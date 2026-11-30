@@ -210,8 +210,21 @@ void Manifest::commit(const std::string& path) const {
     throw std::runtime_error(std::string("manifest: fsync failed: ") + std::strerror(e));
   }
   ::close(fd);
+  // ---- crash-injection points (multi-phase crash tests only) ----
+  // These process-exits simulate crashes at precise commit stages. They are
+  // active only when the corresponding env var is set (set by tests). They do
+  // NOT emulate power loss: process exit preserves page-cache contents, so a
+  // crash here proves crash-CONSISTENCY, not power-loss durability.
+  if (const char* cp = ::getenv("TD_CRASH_BEFORE_RENAME")) {
+    (void)cp;
+    ::_exit(137);
+  }
   if (::rename(tmp.c_str(), path.c_str()) != 0) {
     throw std::runtime_error(std::string("manifest: rename failed: ") + std::strerror(errno));
+  }
+  if (const char* cp = ::getenv("TD_CRASH_AFTER_RENAME")) {
+    (void)cp;
+    ::_exit(138);  // renamed but directory not yet fsynced
   }
   // fsync the directory so the rename itself is durable.
   size_t slash = path.find_last_of('/');

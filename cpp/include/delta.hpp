@@ -31,6 +31,16 @@ struct DeltaParams {
   int zstd_level = 3;
   double min_gain = 0.02;        // encoded must be >= 2% smaller than B to be worth it
   size_t sparse_gap = 16;        // sparse run merge threshold
+  // Joint-cost weights (0 = pure size, the default): the chosen candidate
+  // minimizes encoded_size + restore_weight * restore_cost + cpu_weight *
+  // candidate_encode_ms, where restore_cost is a processed-bytes estimate.
+  double restore_weight = 0.0;
+  double cpu_weight = 0.0;
+  // Sample-based candidate gating (predict mode): estimate the XOR nonzero
+  // ratio from a ~3% strided sample BEFORE any encoding; skip candidates
+  // that cannot win at that density. Trades a small risk of misprediction
+  // for a large encode-time reduction on dense deltas.
+  bool predict = false;
 };
 
 struct DeltaDecision {

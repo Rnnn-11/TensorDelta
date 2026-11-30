@@ -78,6 +78,19 @@ int main(int argc, char** argv) {
     p.force_strategy = int(DeltaStrategy::kSparseZstd);
   } else if (mode == "adaptive") {
     p.enable_delta = true;
+  } else if (mode == "adaptivep") {
+    p.enable_delta = true;
+    p.predict_mode = true;  // sample-based candidate gating
+  } else if (mode == "adaptivej") {
+    p.enable_delta = true;
+    p.restore_weight = 1.0;  // joint-cost objective: 1 byte of restore work
+                             // weighted like 1 byte of storage
+  } else if (mode == "adaptivecpu") {
+    p.enable_delta = true;
+    p.cpu_weight = 20.0;  // weight encode CPU ms heavily
+  } else if (mode == "fullcopy") {
+    p.enable_delta = false;
+    p.disable_dedup = true;  // TRUE full rewrite: every version writes all bytes
   } else {
     std::cerr << "unknown mode " << mode << "\n";
     return 2;

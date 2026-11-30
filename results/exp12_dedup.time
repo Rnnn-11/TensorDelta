@@ -1,18 +1,18 @@
 	Command being timed: "build/bench_delta dedup data/td_exp/e12_dedup 128 10 1024 10"
-	User time (seconds): 0.97
-	System time (seconds): 1.69
-	Percent of CPU this job got: 52%
-	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:05.12
+	User time (seconds): 0.89
+	System time (seconds): 1.97
+	Percent of CPU this job got: 50%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:05.72
 	Average shared text size (kbytes): 0
 	Average unshared data size (kbytes): 0
 	Average stack size (kbytes): 0
 	Average total size (kbytes): 0
-	Maximum resident set size (kbytes): 1578552
+	Maximum resident set size (kbytes): 1578792
 	Average resident set size (kbytes): 0
 	Major (requiring I/O) page faults: 0
-	Minor (reclaiming a frame) page faults: 689093
-	Voluntary context switches: 849
-	Involuntary context switches: 253
+	Minor (reclaiming a frame) page faults: 689063
+	Voluntary context switches: 448
+	Involuntary context switches: 303
 	Swaps: 0
 	File system inputs: 16
 	File system outputs: 301600

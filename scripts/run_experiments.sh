@@ -40,8 +40,12 @@ run_bench () {  # $1=csv_name  $2=binary  $3...=args
   echo " <- $name" >> results/meta.txt
 }
 
-echo "== Experiment 1+2: storage strategies (dedup & delta encoding) =="
-for m in full dedup zstd sparse sparsezstd adaptive; do
+echo "== Experiment 1+2: storage strategies (layered baselines + delta encoding) =="
+# fullcopy = TRUE full rewrite (no dedup, no delta)  <- the honest baseline
+# dedup    = block dedup only
+# zstd/sparse/sparsezstd/adaptive = dedup + delta encodings
+# adaptivep = adaptive with sample-based candidate gating (predict mode)
+for m in fullcopy dedup zstd sparse sparsezstd adaptive adaptivep; do
   rm -rf $DATA/e12_$m
   run_bench "exp12_$m" bench_delta $m $DATA/e12_$m $MIB $STEPS $BLOCK 10
   rm -rf $DATA/e12_$m
@@ -63,12 +67,29 @@ for depth in 1 2 5 10; do
   rm -rf $DATA/e4_$depth
 done
 
-echo "== Experiment 5: async write (sync / async / pipeline) =="
+echo "== Experiment 5: async write (sync / async / pipeline / sustained) =="
 for m in sync async pipeline; do
   rm -rf $DATA/e5_$m
   run_bench "exp5_$m" bench_async $m $DATA/e5_$m $ASYNC_MIB 6 $BLOCK
   rm -rf $DATA/e5_$m
 done
+# sustained end-to-end: 100 training iterations, save every `steps`
+$BUILD/bench_async sustainedsync $DATA/e5s_sync $ASYNC_MIB 10 $BLOCK \
+  | grep sustained > results/exp5_sustained_sync.txt
+$BUILD/bench_async sustainedp $DATA/e5s_pipe $ASYNC_MIB 10 $BLOCK \
+  | grep sustained > results/exp5_sustained_pipe.txt
+cat results/exp5_sustained_sync.txt results/exp5_sustained_pipe.txt
+rm -rf $DATA/e5s_sync $DATA/e5s_pipe
+
+echo "== Experiment 7: scale & update-pattern matrix (with Adam-style state) =="
+for pat in local sparse tiny big; do
+  rm -rf $DATA/e7_100_$pat
+  run_bench "exp7_wl_100MiB_$pat" bench_workload $DATA/e7_100_$pat 100 6 1024 $pat
+  rm -rf $DATA/e7_100_$pat
+done
+rm -rf $DATA/e7_1g
+run_bench "exp7_wl_1GiB_tiny" bench_workload $DATA/e7_1g 1024 3 1024 tiny
+rm -rf $DATA/e7_1g
 
 echo "== Experiment 6: real PyTorch checkpoints (optional, needs torch) =="
 if python3 -c "import torch" 2>/dev/null; then

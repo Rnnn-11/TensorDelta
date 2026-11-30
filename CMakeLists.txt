@@ -76,6 +76,9 @@ target_link_libraries(td_test_delta_engine PRIVATE tensordelta_core)
 add_executable(td_test_async cpp/tests/test_async.cpp)
 target_link_libraries(td_test_async PRIVATE tensordelta_core)
 
+add_executable(td_test_crash_inject cpp/tests/test_crash_inject.cpp)
+target_link_libraries(td_test_crash_inject PRIVATE tensordelta_core)
+
 # --- Demo ---
 add_executable(demo_mvp cpp/tests/demo_mvp.cpp)
 target_link_libraries(demo_mvp PRIVATE tensordelta_core)
@@ -92,3 +95,6 @@ target_link_libraries(bench_delta PRIVATE tensordelta_core)
 
 add_executable(bench_async benchmarks/bench_async.cpp)
 target_link_libraries(bench_async PRIVATE tensordelta_core)
+
+add_executable(bench_workload benchmarks/bench_workload.cpp)
+target_link_libraries(bench_workload PRIVATE tensordelta_core)

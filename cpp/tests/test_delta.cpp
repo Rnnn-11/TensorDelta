@@ -109,6 +109,58 @@ static void test_strategy_names() {
            std::string("xor+sparse+zstd"));
 }
 
+static void test_predict_mode() {
+  // Predict mode gates candidates via a sampled nonzero ratio. On clear-cut
+  // data it must pick the same strategy as exhaustive mode; either way the
+  // roundtrip must stay exact.
+  // (a) sparse-friendly: 1-byte change
+  {
+    auto A = gen(1 << 16, 61);
+    auto B = A;
+    B[500] ^= 0xFF;
+    DeltaDecision d0 = encode_delta(A.data(), B.data(), A.size(), {});
+    DeltaDecision d1 = encode_delta(A.data(), B.data(), A.size(), {3, 0.02, 16, 0, 0, true});
+    CHECK_EQ(d0.strategy, d1.strategy);
+    auto B1 = decode_delta(d1.strategy, A.data(), A.size(), d1.encoded.data(), d1.encoded.size());
+    CHECK(std::memcmp(B1.data(), B.data(), B.size()) == 0);
+  }
+  // (b) dense random delta: predict skips sparse family, falls back to full
+  {
+    auto A = gen(1 << 16, 62);
+    auto B = gen(1 << 16, 63);
+    DeltaParams dp;
+    dp.predict = true;
+    DeltaDecision d = encode_delta(A.data(), B.data(), A.size(), dp);
+    CHECK_EQ(d.strategy, DeltaStrategy::kFull);
+  }
+  // (c) predict saves encode time on dense data (gate skips sparse family)
+  {
+    auto A = gen(1 << 18, 64);
+    auto B = gen(1 << 18, 65);
+    DeltaDecision d0 = encode_delta(A.data(), B.data(), A.size(), {});
+    DeltaParams dp;
+    dp.predict = true;
+    DeltaDecision d1 = encode_delta(A.data(), B.data(), A.size(), dp);
+    CHECK_LT(d1.encode_ms, d0.encode_ms);
+  }
+}
+
+static void test_joint_weights() {
+  // With a huge cpu_weight, the zero-encode-cost kFull must win even over
+  // strategies with much smaller payloads.
+  auto A = gen(1 << 16, 71);
+  auto B = A;
+  B[100] ^= 0xFF;  // sparse would encode to ~20 bytes
+  DeltaParams dp;
+  dp.cpu_weight = 1e9;  // any nonzero encode time dwarfs the size term
+  DeltaDecision d = encode_delta(A.data(), B.data(), A.size(), dp);
+  CHECK_EQ(d.strategy, DeltaStrategy::kFull);
+
+  // Default weights keep pure-size behavior.
+  DeltaDecision d0 = encode_delta(A.data(), B.data(), A.size(), {});
+  CHECK_EQ(d0.strategy, DeltaStrategy::kSparse);
+}
+
 int main() {
   int rc = 0;
   rc |= run_suite("test_delta", [] {
@@ -119,6 +171,8 @@ int main() {
     test_identical_zero_delta();
     test_min_gain_gate();
     test_strategy_names();
+    test_predict_mode();
+    test_joint_weights();
   });
   return rc;
 }

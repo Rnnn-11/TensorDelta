@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -40,15 +41,21 @@ class BlockStore {
   // Write block payloads (append). Deduplicates via the in-memory index:
   // hash hit is confirmed with a full byte comparison before reusing.
   // status[i] is 0 when block i was newly stored, 1 when deduplicated.
+  // locations[i] is the on-disk location of block i (dedup'd or written).
+  // With dedup=false (true-full-rewrite baseline), the index is bypassed:
+  // every payload is written even if identical content already exists, and
+  // entries are not added to the index (locations come from the manifest).
   struct PutStats {
     uint64_t bytes_written = 0;
     uint64_t blocks_new = 0;
     uint64_t blocks_dedup = 0;
     std::vector<uint8_t> status;
+    std::vector<BlockLocation> locations;
   };
   PutStats put_blocks(const std::vector<BlockId>& ids,
                       const std::vector<const uint8_t*>& payloads,
-                      const std::vector<uint64_t>& sizes);
+                      const std::vector<uint64_t>& sizes,
+                      bool dedup = true);
 
   // Read a block by location into `out` (resized). Verifies the payload
   // hashes back to `id`; throws std::runtime_error on mismatch or I/O error.
@@ -70,6 +77,15 @@ class BlockStore {
   void seal_segment();
 
   uint32_t segment_count() const;
+
+  // Orphan GC: delete segment FILES that contain no manifest-referenced
+  // entry, and purge unreferenced entries from the in-memory index.
+  // `referenced` holds (segment_id, payload_offset) pairs collected from the
+  // committed manifest. Called by Engine at open. Files that contain at
+  // least one referenced entry are kept (partially-garbled tails inside kept
+  // files are harmless; full compaction is future work). Harmless if the
+  // store is fully referenced.
+  void gc_unreferenced(const std::set<std::pair<uint32_t, uint64_t>>& referenced);
 
  private:
 

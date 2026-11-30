@@ -165,14 +165,55 @@ uint32_t BlockStore::segment_count() const {
   return next_segment_id_;
 }
 
+void BlockStore::gc_unreferenced(const std::set<std::pair<uint32_t, uint64_t>>& referenced) {
+  std::lock_guard<std::mutex> lk(mu_);
+
+  // Purge unreferenced index entries; remember segments that still hold at
+  // least one referenced entry.
+  std::set<uint32_t> referenced_segs;
+  for (auto it = index_.begin(); it != index_.end();) {
+    std::pair<uint32_t, uint64_t> key{it->second.segment_id, it->second.offset};
+    if (referenced.count(key)) {
+      referenced_segs.insert(it->second.segment_id);
+      ++it;
+    } else {
+      it = index_.erase(it);
+    }
+  }
+  // Manifest-referenced locations that are not in the index (dedup-disabled
+  // full-rewrite stores) still protect their files from deletion.
+  for (const auto& r : referenced) referenced_segs.insert(r.first);
+
+  // Delete whole files with no referenced entries.
+  std::vector<std::string> doomed;
+  DIR* d = ::opendir(blocks_dir_.c_str());
+  if (d) {
+    while (dirent* e = ::readdir(d)) {
+      std::string n = e->d_name;
+      if (n.size() == 16 && n.compare(0, 4, "seg_") == 0 && n.compare(12, 4, ".tds") == 0) {
+        uint32_t seg = static_cast<uint32_t>(std::strtoul(n.c_str() + 4, nullptr, 10));
+        if (!referenced_segs.count(seg)) doomed.push_back(n);
+      }
+    }
+    ::closedir(d);
+  }
+  for (const auto& n : doomed) {
+    if (::unlink((blocks_dir_ + "/" + n).c_str()) == 0) {
+      // index entries for that file were already purged above
+    }
+  }
+}
+
 BlockStore::PutStats BlockStore::put_blocks(const std::vector<BlockId>& ids,
                                             const std::vector<const uint8_t*>& payloads,
-                                            const std::vector<uint64_t>& sizes) {
+                                            const std::vector<uint64_t>& sizes,
+                                            bool dedup) {
   if (ids.size() != payloads.size() || ids.size() != sizes.size())
     throw std::invalid_argument("put_blocks: array length mismatch");
 
   PutStats stats;
   stats.status.resize(ids.size(), 0);
+  stats.locations.resize(ids.size());
   std::lock_guard<std::mutex> lk(mu_);
 
   int fd = ::open(segment_path(blocks_dir_, cur_segment_).c_str(), O_WRONLY | O_CREAT | O_APPEND,
@@ -200,7 +241,7 @@ BlockStore::PutStats BlockStore::put_blocks(const std::vector<BlockId>& ids,
     const uint8_t* payload = payloads[i];
     const uint64_t size = sizes[i];
 
-    auto it = index_.find(id);
+    auto it = dedup ? index_.find(id) : index_.end();
     if (it != index_.end()) {
       // Hash hit: confirm with a full byte comparison against stored data.
       int rfd = ::open(segment_path(blocks_dir_, it->second.segment_id).c_str(), O_RDONLY);
@@ -212,6 +253,7 @@ BlockStore::PutStats BlockStore::put_blocks(const std::vector<BlockId>& ids,
       if (ok && std::memcmp(stored.data(), payload, static_cast<size_t>(size)) == 0) {
         ++stats.blocks_dedup;
         stats.status[i] = 1;
+        stats.locations[i] = it->second;
         continue;  // deduplicated, nothing to write
       }
       // Content addressing requires: equal hash <=> equal bytes. If bytes
@@ -233,7 +275,10 @@ BlockStore::PutStats BlockStore::put_blocks(const std::vector<BlockId>& ids,
     loc.segment_id = cur_segment_;
     loc.offset = off - size;  // payload start
     loc.size = size;
-    index_.emplace(id, loc);
+    if (dedup) index_.emplace(id, loc);
+    // With dedup=false (full-rewrite baseline), locations are recovered from
+    // the manifest on restore; the index intentionally stays clean.
+    stats.locations[i] = loc;
 
     ++stats.blocks_new;
     stats.status[i] = 0;
