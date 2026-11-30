@@ -13,7 +13,7 @@ using namespace td;
 using namespace tdtest;
 
 static std::string fresh_root(const std::string& tag) {
-  std::string root = "/tmp/td_test_storage_" + tag;
+  std::string root = "/data5/ddong/TensorDelta/data/td_test_storage_" + tag;
   std::string cmd = "rm -rf " + root;
   if (system(cmd.c_str()) != 0) {
     // best-effort cleanup; mkdir below will still fail if this matters

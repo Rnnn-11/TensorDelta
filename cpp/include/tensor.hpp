@@ -35,4 +35,18 @@ inline size_t shape_numel(const std::vector<int64_t>& shape) {
   return n;
 }
 
+// Bytes per element for supported dtype names (torch-style strings).
+inline uint64_t dtype_size(const std::string& dtype) {
+  if (dtype == "float32" || dtype == "int32" || dtype == "uint32") return 4;
+  if (dtype == "float64" || dtype == "int64" || dtype == "uint64" ||
+      dtype == "complex64")
+    return 8;
+  if (dtype == "complex128") return 16;
+  if (dtype == "float16" || dtype == "bfloat16" || dtype == "int16" ||
+      dtype == "uint16")
+    return 2;
+  if (dtype == "int8" || dtype == "uint8" || dtype == "bool") return 1;
+  return 1;  // unknown: treat payload as opaque bytes
+}
+
 }  // namespace td

@@ -109,7 +109,7 @@ static void test_version_refused() {
 }
 
 static void test_commit_and_load() {
-  std::string root = "/tmp/td_test_manifest";
+  std::string root = "/data5/ddong/TensorDelta/data/td_test_manifest";
   ::mkdir(root.c_str(), 0755);
   std::string path = root + "/manifest.bin";
   ::remove(path.c_str());

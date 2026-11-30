@@ -37,9 +37,16 @@ add_library(tensordelta_core STATIC
   cpp/src/manifest.cpp
   cpp/src/storage.cpp
   cpp/src/engine.cpp
+  cpp/src/async_writer.cpp
 )
+set_property(TARGET tensordelta_core PROPERTY POSITION_INDEPENDENT_CODE ON)
 target_include_directories(tensordelta_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/cpp/include)
 target_link_libraries(tensordelta_core PUBLIC xxhash ${ZSTD_TARGET} Threads::Threads)
+
+# C ABI shared library consumed by the Python SDK via ctypes.
+add_library(tensordelta SHARED cpp/src/c_api.cpp)
+target_link_libraries(tensordelta PRIVATE tensordelta_core)
+set_target_properties(tensordelta PROPERTIES OUTPUT_NAME tensordelta)
 
 # --- Tests (lightweight assertion framework, no external deps) ---
 add_executable(td_test_hash cpp/tests/test_hash.cpp)
@@ -66,6 +73,9 @@ target_link_libraries(td_test_delta PRIVATE tensordelta_core)
 add_executable(td_test_delta_engine cpp/tests/test_delta_engine.cpp)
 target_link_libraries(td_test_delta_engine PRIVATE tensordelta_core)
 
+add_executable(td_test_async cpp/tests/test_async.cpp)
+target_link_libraries(td_test_async PRIVATE tensordelta_core)
+
 # --- Demo ---
 add_executable(demo_mvp cpp/tests/demo_mvp.cpp)
 target_link_libraries(demo_mvp PRIVATE tensordelta_core)
@@ -79,3 +89,6 @@ target_link_libraries(bench_baseline PRIVATE tensordelta_core)
 
 add_executable(bench_delta benchmarks/bench_delta.cpp)
 target_link_libraries(bench_delta PRIVATE tensordelta_core)
+
+add_executable(bench_async benchmarks/bench_async.cpp)
+target_link_libraries(bench_async PRIVATE tensordelta_core)

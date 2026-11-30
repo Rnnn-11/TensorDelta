@@ -44,7 +44,7 @@ double ms_since(std::chrono::steady_clock::time_point t0) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string root = argc > 1 ? argv[1] : "/tmp/td_bench_baseline";
+  std::string root = argc > 1 ? argv[1] : "/data5/ddong/TensorDelta/data/td_bench_baseline";
   size_t tensor_mib = argc > 2 ? std::stoul(argv[2]) : 128;
   int versions = argc > 3 ? std::stoi(argv[3]) : 10;
   uint64_t block_size = (argc > 4 ? std::stoul(argv[4]) : 1024) * 1024;

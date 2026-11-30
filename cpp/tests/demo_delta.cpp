@@ -53,7 +53,7 @@ std::string strategy_counts_str(const SaveResult& r) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string root = argc > 1 ? argv[1] : "/tmp/td_demo_delta";
+  std::string root = argc > 1 ? argv[1] : "/data5/ddong/TensorDelta/data/td_demo_delta";
   const uint64_t block_size = 256 * 1024;
 
   std::cout << "=== TensorDelta Phase 2 delta demo ===\n";
