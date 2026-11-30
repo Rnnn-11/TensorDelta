@@ -71,6 +71,13 @@ std::vector<uint8_t> zstd_decompress_any(const uint8_t* src, size_t n) {
       ZSTD_freeDStream(ds);
       throw std::runtime_error(std::string("zstd_decompress_any: ") + ZSTD_getErrorName(r));
     }
+    // No-progress guard: input exhausted but the frame is still incomplete
+    // (truncated/corrupt payload). Without this, decompressStream would be
+    // called forever with empty input -> 100% CPU spin.
+    if (ob.pos == 0 && in.pos == in.size && r != 0) {
+      ZSTD_freeDStream(ds);
+      throw std::runtime_error("zstd_decompress_any: truncated frame (no progress)");
+    }
     out_pos += ob.pos;
     if (r == 0 && in.pos == in.size) break;  // frame complete, input consumed
   }
