@@ -62,6 +62,7 @@ int main(int argc, char** argv) {
   int versions = argc > 3 ? std::stoi(argv[3]) : 6;
   uint64_t block_size = (argc > 4 ? std::stoul(argv[4]) : 1024) * 1024;
   std::string pattern = argc > 5 ? argv[5] : "tiny";
+  int encode_threads = argc > 6 ? std::stoi(argv[6]) : 1;
 
   const size_t wbytes = size_mib << 20;          // weights
   const size_t sbytes = 2 * size_mib << 20;      // Adam m+v: 2x model size
@@ -70,7 +71,9 @@ int main(int argc, char** argv) {
   std::cout << "pattern,size_mib,step,component,save_ms,restore_ms,logical_bytes,"
                "content_bytes,delta_bytes,ref,delta,full,verify\n";
   try {
-    Engine engine(root, make_params(block_size));
+    EngineParams ep = make_params(block_size);
+    ep.encode_threads = encode_threads;
+    Engine engine(root, ep);
     std::mt19937 rng(7);
 
     std::vector<uint8_t> w = gen(wbytes, 1);
@@ -135,11 +138,14 @@ int main(int argc, char** argv) {
                 << r.delta.blocks_delta << "," << r.delta.blocks_full_new << ","
                 << (ok ? "OK" : "FAIL") << "\n";
       // phase breakdown (profiling columns; ignored by CSV parsers that
-      // don't need them)
-      std::cout << pattern << "," << size_mib << "," << step << ",phases," << save_ms << ","
-                << restore_ms << ",probe_ms=" << r.delta.probe_ms
+      // don't need them). encode_ms = cumulative per-task sum (~CPU time);
+      // encode_wall_ms = wall time of the parallel encode phase.
+      std::cout << pattern << "," << size_mib << "," << step << ",phases,threads=" << encode_threads
+                << ",save_ms=" << save_ms
+                << ",encode_wall_ms=" << r.delta.encode_wall_ms
+                << ",encode_cum_ms=" << r.delta.encode_ms
+                << ",probe_ms=" << r.delta.probe_ms
                 << ",base_ms=" << r.delta.base_ms
-                << ",encode_ms=" << r.delta.encode_ms
                 << ",batch_put_ms=" << r.delta.batch_put_ms
                 << ",manifest_ms=" << r.delta.manifest_ms << ",OK\n";
       if (!ok) {
