@@ -42,8 +42,8 @@ std::vector<uint8_t> sparse_decode(const uint8_t* enc, size_t n, size_t expected
 // mantissa) cost 1-3 bytes instead of 4. Tail bytes (n % 4) are copied raw.
 // Worst case ~1.25x expansion on random data; the adaptive decision takes
 // care of that. Requires a decode with the exact original size.
-std::vector<uint8_t> fpc_encode(const uint8_t* src, size_t n);
-std::vector<uint8_t> fpc_decode(const uint8_t* enc, size_t enc_n, size_t expected_size);
+std::vector<uint8_t> wordvarint_encode(const uint8_t* src, size_t n);
+std::vector<uint8_t> wordvarint_decode(const uint8_t* enc, size_t enc_n, size_t expected_size);
 
 // Number of nonzero bytes in [src, src+n) — used for decision diagnostics.
 uint64_t count_nonzero(const uint8_t* src, size_t n);

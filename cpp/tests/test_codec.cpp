@@ -169,7 +169,7 @@ static void test_sparse_corruption_throws() {
   CHECK_THROWS(sparse_decode(trunc.data(), trunc.size(), delta.size()));
 }
 
-static void test_fpc_roundtrip() {
+static void test_wordvarint_roundtrip() {
   // Low-magnitude word deltas: varint should shrink 4-byte words.
   std::vector<uint8_t> data(100 * 4, 0);
   std::mt19937 rng(11);
@@ -178,34 +178,34 @@ static void test_fpc_roundtrip() {
     v ^= (rng() % 256);  // tiny xor deltas
     std::memcpy(data.data() + i * 4, &v, 4);
   }
-  auto enc = fpc_encode(data.data(), data.size());
+  auto enc = wordvarint_encode(data.data(), data.size());
   CHECK_LT(enc.size(), data.size() / 2);
-  auto dec = fpc_decode(enc.data(), enc.size(), data.size());
+  auto dec = wordvarint_decode(enc.data(), enc.size(), data.size());
   CHECK(std::memcmp(dec.data(), data.data(), data.size()) == 0);
   // tail bytes (n % 4) round-trip too
   std::vector<uint8_t> odd = data;
   odd.push_back(0xAB);
   odd.push_back(0xCD);
   odd.push_back(0xEF);
-  auto enc2 = fpc_encode(odd.data(), odd.size());
-  auto dec2 = fpc_decode(enc2.data(), enc2.size(), odd.size());
+  auto enc2 = wordvarint_encode(odd.data(), odd.size());
+  auto dec2 = wordvarint_decode(enc2.data(), enc2.size(), odd.size());
   CHECK(std::memcmp(dec2.data(), odd.data(), odd.size()) == 0);
 }
 
-static void test_fpc_worst_case() {
+static void test_wordvarint_worst_case() {
   // Random data: varint expands ~1.25x; decode must still be exact.
   auto data = gen(1000, 77);
-  auto enc = fpc_encode(data.data(), data.size());
-  auto dec = fpc_decode(enc.data(), enc.size(), data.size());
+  auto enc = wordvarint_encode(data.data(), data.size());
+  auto dec = wordvarint_decode(enc.data(), enc.size(), data.size());
   CHECK(std::memcmp(dec.data(), data.data(), data.size()) == 0);
 }
 
-static void test_fpc_corruption_throws() {
+static void test_wordvarint_corruption_throws() {
   std::vector<uint8_t> data(64, 0);
-  auto enc = fpc_encode(data.data(), data.size());
+  auto enc = wordvarint_encode(data.data(), data.size());
   std::vector<uint8_t> trunc(enc.begin(), enc.begin() + enc.size() - 1);
-  CHECK_THROWS(fpc_decode(trunc.data(), trunc.size(), data.size()));
-  CHECK_THROWS(fpc_decode(enc.data(), enc.size() + 4, data.size()));
+  CHECK_THROWS(wordvarint_decode(trunc.data(), trunc.size(), data.size()));
+  CHECK_THROWS(wordvarint_decode(enc.data(), enc.size() + 4, data.size()));
 }
 
 int main() {
@@ -218,9 +218,9 @@ int main() {
     test_sparse_all_zero_and_all_nonzero();
     test_sparse_nonzero_tail();
     test_sparse_fuzz_vs_reference();
-    test_fpc_roundtrip();
-    test_fpc_worst_case();
-    test_fpc_corruption_throws();
+    test_wordvarint_roundtrip();
+    test_wordvarint_worst_case();
+    test_wordvarint_corruption_throws();
     test_sparse_corruption_throws();
   });
   return rc;

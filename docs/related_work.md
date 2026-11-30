@@ -40,10 +40,10 @@
   通用压缩器（gzip/zstd）对浮点数据接近无效。
 - **对比**：我们的实测印证了文献——zstd 整包压 128 MiB 均匀 float32
   仅省 8%（实测 92.21%）。**TensorDelta v0.4 借鉴该路线实现了第 5 个
-  编码候选 `xor+fpc`**（连续字 XOR + varint），使自适应决策框架直接
+  编码候选 `xor+wordvarint`**（连续字 XOR + varint），使自适应决策框架直接
   受益于文献结论；合成负载实测其对"低幅值字间差异"数据有效
-  （test_codec::test_fpc_roundtrip），真实 SGD 负载上 zstd 仍占优
-  （71.1%，fpc 未胜出——诚实记录）。
+  （test_codec::test_wordvarint_roundtrip），真实 SGD 负载上 zstd 仍占优
+  （71.1%，wordvarint 未胜出——诚实记录）。
 
 ### 工业系统
 - **ByteCheckpoint（2024）/ IncrCP（VLDB'25）/ DeepSpeed / PyTorch DCP**：

@@ -211,8 +211,8 @@ SaveResult Engine::save(const std::string& checkpoint_name,
                 } else if (s == DeltaStrategy::kSparse) {
                   dec.encoded = sparse_encode(delta_raw.data(), delta_raw.size(),
                                               {params_.sparse_gap});
-                } else if (s == DeltaStrategy::kFpc) {
-                  dec.encoded = fpc_encode(delta_raw.data(), delta_raw.size());
+                } else if (s == DeltaStrategy::kWordVarint) {
+                  dec.encoded = wordvarint_encode(delta_raw.data(), delta_raw.size());
                 } else {
                   auto sp = sparse_encode(delta_raw.data(), delta_raw.size(),
                                           {params_.sparse_gap});

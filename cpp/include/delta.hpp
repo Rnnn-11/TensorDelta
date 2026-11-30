@@ -19,7 +19,8 @@ enum class DeltaStrategy : uint8_t {
   kZstd = 1,       // B = A XOR zstd_dec(enc), enc = zstd(delta_raw)
   kSparse = 2,     // B = A XOR sparse_dec(enc)
   kSparseZstd = 3, // enc = zstd(sparse(delta_raw))
-  kFpc = 4,        // enc = fpc(delta_raw) (varint of consecutive-word XOR)
+  kWordVarint = 4,  // enc = wordvarint(delta_raw): consecutive-word XOR + varint
+                    // (FPC-inspired; NOT the classic FPC algorithm)
 };
 
 const char* delta_strategy_name(DeltaStrategy s);

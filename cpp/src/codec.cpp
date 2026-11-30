@@ -145,7 +145,7 @@ uint64_t count_nonzero(const uint8_t* src, size_t n) {
 }
 
 // --- FPC-style codec ---
-std::vector<uint8_t> fpc_encode(const uint8_t* src, size_t n) {
+std::vector<uint8_t> wordvarint_encode(const uint8_t* src, size_t n) {
   std::vector<uint8_t> out;
   out.reserve(n);
   uint32_t prev = 0;
@@ -165,7 +165,7 @@ std::vector<uint8_t> fpc_encode(const uint8_t* src, size_t n) {
   return out;
 }
 
-std::vector<uint8_t> fpc_decode(const uint8_t* enc, size_t enc_n, size_t expected_size) {
+std::vector<uint8_t> wordvarint_decode(const uint8_t* enc, size_t enc_n, size_t expected_size) {
   std::vector<uint8_t> out(expected_size, 0);
   size_t ip = 0;
   uint32_t prev = 0;

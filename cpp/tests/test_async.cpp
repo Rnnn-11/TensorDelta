@@ -141,12 +141,24 @@ static void test_error_propagation() {
       threw = true;
     }
     CHECK(threw);
+    // P0 fix regression: a FAILED job must NOT be reported durable.
+    CHECK(!aw.durable(h));
   }
   CHECK(::chmod(blocks.c_str(), 0755) == 0);
 
   // Store still consistent: last committed checkpoint restores.
   auto rb = engine.restore(1);
   CHECK(bytes_equal(rb[0], v1));
+
+  // After a failed job, the writer still accepts and completes new work.
+  {
+    AsyncWriter aw(engine);
+    auto v3 = gen(256 * 1024, 23);
+    auto h3 = aw.stage("s3", {make_tensor("w", v3)});
+    auto r3 = aw.await(h3);
+    CHECK(aw.durable(h3));
+    CHECK(bytes_equal(engine.restore(r3.checkpoint_id)[0], v3));
+  }
 }
 
 // Crash mid-write: staged job vanishes, committed history stays intact.
@@ -201,6 +213,51 @@ static void test_drain() {
   CHECK_EQ(engine.list_checkpoints().size(), size_t(5));
 }
 
+// P0-B regression: queue_depth bounds OUTSTANDING jobs (running + queued),
+// never exceeded even with a slow worker.
+static void test_outstanding_bound() {
+  std::string root = fresh_root("bound");
+  Engine engine(root, make_params(1024 * 1024));
+  AsyncConfig cfg;
+  cfg.queue_depth = 2;
+  AsyncWriter aw(engine, cfg);
+  std::vector<AsyncWriter::Handle> hs;
+  for (int i = 0; i < 4; ++i) {
+    auto buf = gen(16 << 20, 60 + i);  // 16 MiB each: worker stays busy
+    auto h = aw.stage("s" + std::to_string(i), {make_tensor("w", buf)});
+    hs.push_back(h);
+    // The stage() call blocks until outstanding < depth, then enqueues:
+    // right after returning, outstanding == depth exactly.
+    CHECK(aw.in_flight() <= size_t(2));
+  }
+  aw.drain();
+  CHECK_EQ(aw.in_flight(), size_t(0));
+  for (int i = 0; i < 4; ++i) {
+    auto expect = gen(16 << 20, 60 + i);
+    CHECK(bytes_equal(engine.restore(hs[i].seq())[0], expect));
+  }
+}
+
+// P0-B scenario 5: destroying the writer with a job still running must
+// drain it (checkpoint committed) rather than lose the staged data.
+static void test_destructor_drains_running_job() {
+  std::string root = fresh_root("dtor");
+  auto v1 = gen(32 << 20, 80);
+  EngineParams p = make_params(1024 * 1024);
+  {
+    Engine engine(root, p);
+    {
+      AsyncWriter aw(engine);
+      aw.stage("staged_before_destroy", {make_tensor("w", v1)});
+      // no drain, no await: destructor must finish the job
+    }
+    // engine still open here: checkpoint must be visible immediately
+    auto cps = engine.list_checkpoints();
+    CHECK_EQ(cps.size(), size_t(1));
+    CHECK(bytes_equal(engine.restore(cps[0].id)[0], v1));
+  }
+}
+
 int main() {
   int rc = 0;
   auto step = [](const char* name) { std::fprintf(stderr, "[enter %s]\n", name); };
@@ -215,6 +272,10 @@ int main() {
     test_crash_recovery();
     step("drain");
     test_drain();
+    step("outstanding_bound");
+    test_outstanding_bound();
+    step("destructor_drains");
+    test_destructor_drains_running_job();
   });
   return rc;
 }

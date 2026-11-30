@@ -185,7 +185,7 @@
    模糊测试"逐一对齐（65 项断言）。教训：向量化重写必须配差分测试。
    （中间的 SWAR haszero64 版本因跨 lane 借位不精确被放弃。）
 2. **XOR 词级向量化 + 无收益候选跳过**：encode_delta 16.6→12.6 ms/MiB。
-3. **xor+fpc 第 5 编码候选**（借鉴 FPC/FCBench 文献路线）：连续字 XOR +
+3. **xor+wordvarint 第 5 编码候选**（借鉴 FPC/FCBench 文献路线）：连续字 XOR +
    varint。低幅值字间差异数据有效（测试验证）；真实 SGD 负载上 zstd
    仍占优（71.1% 不变）——诚实记录，决策框架按数据自动落选。
 4. **delta 写入批量化**：每 checkpoint 一次 put+fsync（原每块一次，
