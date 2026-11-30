@@ -1,0 +1,64 @@
+cmake_minimum_required(VERSION 3.16)
+project(TensorDelta CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE RelWithDebInfo)
+endif()
+
+find_package(Threads REQUIRED)
+find_package(PkgConfig QUIET)
+if(PkgConfig_FOUND)
+  pkg_check_modules(ZSTD IMPORTED_TARGET libzstd)
+endif()
+if(NOT ZSTD_FOUND)
+  # Fallback: system zstd headers/lib are known to exist at /usr/include.
+  add_library(zstd_fallback INTERFACE)
+  target_include_directories(zstd_fallback INTERFACE /usr/include)
+  target_link_libraries(zstd_fallback INTERFACE /usr/lib/x86_64-linux-gnu/libzstd.so)
+  set(ZSTD_TARGET zstd_fallback)
+else()
+  set(ZSTD_TARGET PkgConfig::ZSTD)
+endif()
+
+# Vendored xxHash (single header, XXH_INLINE_ALL)
+add_library(xxhash INTERFACE)
+target_include_directories(xxhash INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/cpp/third_party/xxhash)
+target_compile_definitions(xxhash INTERFACE XXH_INLINE_ALL)
+
+add_library(tensordelta_core STATIC
+  cpp/src/hash.cpp
+  cpp/src/block.cpp
+  cpp/src/manifest.cpp
+  cpp/src/storage.cpp
+  cpp/src/engine.cpp
+)
+target_include_directories(tensordelta_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/cpp/include)
+target_link_libraries(tensordelta_core PUBLIC xxhash ${ZSTD_TARGET} Threads::Threads)
+
+# --- Tests (lightweight assertion framework, no external deps) ---
+add_executable(td_test_hash cpp/tests/test_hash.cpp)
+target_link_libraries(td_test_hash PRIVATE tensordelta_core)
+
+add_executable(td_test_block cpp/tests/test_block.cpp)
+target_link_libraries(td_test_block PRIVATE tensordelta_core)
+
+add_executable(td_test_manifest cpp/tests/test_manifest.cpp)
+target_link_libraries(td_test_manifest PRIVATE tensordelta_core)
+
+add_executable(td_test_storage cpp/tests/test_storage.cpp)
+target_link_libraries(td_test_storage PRIVATE tensordelta_core)
+
+add_executable(td_test_engine cpp/tests/test_engine.cpp)
+target_link_libraries(td_test_engine PRIVATE tensordelta_core)
+
+# --- Demo ---
+add_executable(demo_mvp cpp/tests/demo_mvp.cpp)
+target_link_libraries(demo_mvp PRIVATE tensordelta_core)
+
+# --- Benchmarks ---
+add_executable(bench_baseline benchmarks/baseline.cpp)
+target_link_libraries(bench_baseline PRIVATE tensordelta_core)

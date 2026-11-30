@@ -1,0 +1,282 @@
+// TensorDelta - storage.cpp
+#include "storage.hpp"
+
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace td {
+
+namespace {
+
+constexpr uint32_t kSegmentFormatVersion = 1;
+constexpr char kSegmentMagic[4] = {'T', 'D', 'S', 'G'};
+constexpr size_t kEntryHeaderSize = 8 + 8 + 8;  // id_lo, id_hi, size
+
+std::string segment_path(const std::string& blocks_dir, uint32_t seg) {
+  char buf[64];
+  std::snprintf(buf, sizeof(buf), "/seg_%08u.tds", static_cast<unsigned>(seg));
+  return blocks_dir + buf;
+}
+
+void ensure_dir(const std::string& path) {
+  ::mkdir(path.c_str(), 0755);  // EEXIST is fine
+}
+
+void throw_errno(const std::string& what, int err) {
+  throw std::runtime_error(what + ": " + std::strerror(err));
+}
+
+// Reads exactly n bytes; returns false on EOF/short read.
+bool read_exact(int fd, void* buf, size_t n, uint64_t& off) {
+  uint8_t* p = static_cast<uint8_t*>(buf);
+  size_t got = 0;
+  while (got < n) {
+    ssize_t r = ::pread(fd, p + got, n - got, static_cast<off_t>(off));
+    if (r <= 0) return false;
+    got += static_cast<size_t>(r);
+    off += static_cast<uint64_t>(r);
+  }
+  return true;
+}
+
+void write_exact(int fd, const void* buf, size_t n, uint64_t& off) {
+  const uint8_t* p = static_cast<const uint8_t*>(buf);
+  size_t put = 0;
+  while (put < n) {
+    ssize_t w = ::pwrite(fd, p + put, n - put, static_cast<off_t>(off));
+    if (w < 0) throw_errno("segment pwrite", errno);
+    put += static_cast<size_t>(w);
+    off += static_cast<uint64_t>(w);
+  }
+}
+
+}  // namespace
+
+// RAII fd wrapper used by the constructor's index rebuild.
+namespace {
+struct FdGuard {
+  int fd;
+  explicit FdGuard(int f) : fd(f) {}
+  ~FdGuard() {
+    if (fd >= 0) ::close(fd);
+  }
+  FdGuard(const FdGuard&) = delete;
+  FdGuard& operator=(const FdGuard&) = delete;
+};
+}  // namespace
+
+BlockStore::BlockStore(std::string root)
+    : root_(std::move(root)), blocks_dir_(root_ + "/blocks") {
+  ensure_dir(root_);
+  ensure_dir(blocks_dir_);
+
+  // Discover existing segments and rebuild the index (self-healing: a torn
+  // final entry from a crash is truncated away).
+  std::vector<uint32_t> seg_ids;
+  DIR* d = ::opendir(blocks_dir_.c_str());
+  if (!d) throw_errno("opendir blocks dir", errno);
+  while (dirent* e = ::readdir(d)) {
+    std::string n = e->d_name;
+    if (n.size() == strlen("seg_00000000.tds") &&
+        n.compare(0, 4, "seg_") == 0 && n.compare(n.size() - 4, 4, ".tds") == 0) {
+      seg_ids.push_back(static_cast<uint32_t>(std::strtoul(n.c_str() + 4, nullptr, 10)));
+    }
+  }
+  ::closedir(d);
+  std::sort(seg_ids.begin(), seg_ids.end());
+
+  for (uint32_t seg : seg_ids) {
+    std::string path = segment_path(blocks_dir_, seg);
+    int fd = ::open(path.c_str(), O_RDWR);
+    if (fd < 0) throw_errno("open segment " + path, errno);
+    uint64_t off = 0;
+    uint8_t hdr[4 + 4];
+    uint64_t logical_end = 0;
+    if (!read_exact(fd, hdr, sizeof(hdr), off)) {
+      // Empty file: a segment was created but nothing written yet. Nothing to
+      // scan; the write path will lay down the header on first append.
+    } else if (std::memcmp(hdr, kSegmentMagic, 4) != 0) {
+      ::close(fd);
+      throw std::runtime_error("segment " + path + ": bad magic (corrupt)");
+    } else {
+      uint32_t segver = 0;
+      std::memcpy(&segver, hdr + 4, 4);
+      if (segver != kSegmentFormatVersion) {
+        ::close(fd);
+        throw std::runtime_error("segment " + path + ": unsupported version " +
+                                 std::to_string(segver));
+      }
+      while (true) {
+        uint8_t eh[kEntryHeaderSize];
+        uint64_t entry_off = off;
+        if (!read_exact(fd, eh, sizeof(eh), off)) { off = entry_off; break; }
+        uint64_t lo, hi, size;
+        std::memcpy(&lo, eh, 8);
+        std::memcpy(&hi, eh + 8, 8);
+        std::memcpy(&size, eh + 16, 8);
+        std::vector<uint8_t> payload(size);
+        if (size > 0 && !read_exact(fd, payload.data(), size, off)) { off = entry_off; break; }
+        BlockId id{lo, hi};
+        BlockId actual = hash_block(payload.data(), static_cast<size_t>(size));
+        if (!(actual == id)) {
+          // Corrupt payload mid-file: refuse silently continuing.
+          ::close(fd);
+          throw std::runtime_error("segment " + path + ": payload hash mismatch at offset " +
+                                   std::to_string(entry_off));
+        }
+        BlockLocation loc;
+        loc.segment_id = seg;
+        loc.offset = entry_off + kEntryHeaderSize;
+        loc.size = size;
+        index_.emplace(id, loc);
+        logical_end = off;
+      }
+    }
+    // Torn tail (crash mid-append): truncate to last complete entry.
+    struct stat st;
+    if (::fstat(fd, &st) == 0 && logical_end < static_cast<uint64_t>(st.st_size)) {
+      if (::ftruncate(fd, static_cast<off_t>(logical_end)) != 0)
+        throw_errno("ftruncate torn segment", errno);
+    }
+    ::close(fd);
+
+    next_segment_id_ = std::max(next_segment_id_, seg + 1);
+    cur_segment_ = seg;
+  }
+  if (seg_ids.empty()) {
+    cur_segment_ = next_segment_id_++;  // 0, next becomes 1
+  }
+}
+
+BlockStore::~BlockStore() = default;
+
+void BlockStore::seal_segment() {
+  std::lock_guard<std::mutex> lk(mu_);
+  cur_segment_ = next_segment_id_++;
+}
+
+uint32_t BlockStore::segment_count() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return next_segment_id_;
+}
+
+BlockStore::PutStats BlockStore::put_blocks(const std::vector<BlockId>& ids,
+                                            const std::vector<const uint8_t*>& payloads,
+                                            const std::vector<uint64_t>& sizes) {
+  if (ids.size() != payloads.size() || ids.size() != sizes.size())
+    throw std::invalid_argument("put_blocks: array length mismatch");
+
+  PutStats stats;
+  std::lock_guard<std::mutex> lk(mu_);
+
+  int fd = ::open(segment_path(blocks_dir_, cur_segment_).c_str(), O_WRONLY | O_CREAT | O_APPEND,
+                  0644);
+  if (fd < 0) throw_errno("open segment for append", errno);
+
+  // Track the file's logical end so offsets are correct under O_APPEND.
+  struct stat st;
+  if (::fstat(fd, &st) != 0) {
+    int e = errno;
+    ::close(fd);
+    throw_errno("fstat segment", e);
+  }
+  uint64_t off = static_cast<uint64_t>(st.st_size);
+  if (off == 0) {
+    // Fresh segment: lay down the file header first.
+    uint8_t shdr[8];
+    std::memcpy(shdr, kSegmentMagic, 4);
+    std::memcpy(shdr + 4, &kSegmentFormatVersion, 4);
+    write_exact(fd, shdr, sizeof(shdr), off);
+  }
+
+  for (size_t i = 0; i < ids.size(); ++i) {
+    const BlockId& id = ids[i];
+    const uint8_t* payload = payloads[i];
+    const uint64_t size = sizes[i];
+
+    auto it = index_.find(id);
+    if (it != index_.end()) {
+      // Hash hit: confirm with a full byte comparison against stored data.
+      int rfd = ::open(segment_path(blocks_dir_, it->second.segment_id).c_str(), O_RDONLY);
+      if (rfd < 0) throw_errno("open segment for dedup verify", errno);
+      std::vector<uint8_t> stored(static_cast<size_t>(size));
+      uint64_t ro = it->second.offset;
+      bool ok = read_exact(rfd, stored.data(), static_cast<size_t>(size), ro);
+      ::close(rfd);
+      if (ok && std::memcmp(stored.data(), payload, static_cast<size_t>(size)) == 0) {
+        ++stats.blocks_dedup;
+        continue;  // deduplicated, nothing to write
+      }
+      // Content addressing requires: equal hash <=> equal bytes. If bytes
+      // differ (or the stored copy is unreadable) this is a hard error,
+      // never a silent fall-through.
+      if (!ok) throw_errno("dedup verify read", errno);
+      throw std::runtime_error("put_blocks: 128-bit hash collision suspected for id " +
+                               id.hex() + " (bytes differ but hashes match)");
+    }
+
+    uint8_t eh[kEntryHeaderSize];
+    std::memcpy(eh, &id.lo, 8);
+    std::memcpy(eh + 8, &id.hi, 8);
+    std::memcpy(eh + 16, &size, 8);
+    write_exact(fd, eh, sizeof(eh), off);
+    if (size > 0) write_exact(fd, payload, static_cast<size_t>(size), off);
+
+    BlockLocation loc;
+    loc.segment_id = cur_segment_;
+    loc.offset = off - size;  // payload start
+    loc.size = size;
+    index_.emplace(id, loc);
+
+    ++stats.blocks_new;
+    stats.bytes_written += size + kEntryHeaderSize;
+  }
+
+  if (::fsync(fd) != 0) {
+    int e = errno;
+    ::close(fd);
+    throw_errno("fsync segment", e);
+  }
+  ::close(fd);
+  return stats;
+}
+
+void BlockStore::register_location(const BlockId& id, BlockLocation loc) {
+  std::lock_guard<std::mutex> lk(mu_);
+  index_.emplace(id, std::move(loc));
+}
+
+const BlockLocation* BlockStore::find(const BlockId& id) const {
+  std::lock_guard<std::mutex> lk(mu_);
+  auto it = index_.find(id);
+  return it == index_.end() ? nullptr : &it->second;
+}
+
+void BlockStore::get_block(const BlockId& id, const BlockLocation& loc,
+                           std::vector<uint8_t>& out) const {
+  std::string path = segment_path(blocks_dir_, loc.segment_id);
+  int fd = ::open(path.c_str(), O_RDONLY);
+  if (fd < 0) throw_errno("open segment " + path, errno);
+
+  out.resize(static_cast<size_t>(loc.size));
+  uint64_t off = loc.offset;
+  bool ok = read_exact(fd, out.data(), static_cast<size_t>(loc.size), off);
+  ::close(fd);
+  if (!ok) throw std::runtime_error("get_block: short read for id " + id.hex());
+
+  BlockId actual = hash_block(out.data(), out.size());
+  if (!(actual == id))
+    throw std::runtime_error("get_block: integrity check failed for id " + id.hex());
+}
+
+}  // namespace td

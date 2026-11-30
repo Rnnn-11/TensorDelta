@@ -1,0 +1,7 @@
+build/
+data/
+results/*.raw
+__pycache__/
+*.pyc
+.cache/
+compile_commands.json
