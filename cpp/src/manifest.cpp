@@ -16,7 +16,7 @@ namespace td {
 
 namespace {
 
-constexpr size_t kHeaderSize = 4 + 4 + 8 + 8 + 8;  // magic, version, seq, body_size, body_crc
+constexpr size_t kHeaderSize = 4 + 4 + 8 + 8 + 8;  // magic, version, seq, body_size, body_xxh64
 
 void put_u32(std::string& s, uint32_t v) {
   s.append(reinterpret_cast<const char*>(&v), 4);
@@ -41,6 +41,7 @@ struct Reader {
     std::memcpy(dst, p, n);
     p += n;
   }
+  uint8_t u8() { uint8_t v; take(&v, 1); return v; }
   uint32_t u32() { uint32_t v; take(&v, 4); return v; }
   uint64_t u64() { uint64_t v; take(&v, 8); return v; }
   int64_t i64() { int64_t v; take(&v, 8); return v; }
@@ -51,6 +52,12 @@ struct Reader {
     std::string s(reinterpret_cast<const char*>(p), n);
     p += n;
     return s;
+  }
+  BlockId block_id() {
+    BlockId id;
+    id.lo = u64();
+    id.hi = u64();
+    return id;
   }
 };
 
@@ -69,6 +76,7 @@ std::string Manifest::serialize() const {
   std::string body;
   put_u64(body, block_size);
   put_u32(body, next_segment_id);
+  put_u32(body, next_delta_segment_id);
   put_u32(body, static_cast<uint32_t>(checkpoints.size()));
   for (const auto& cp : checkpoints) {
     put_u64(body, cp.id);
@@ -81,15 +89,23 @@ std::string Manifest::serialize() const {
       put_u64(body, t.meta.nbytes);
       put_u64(body, static_cast<uint64_t>(t.meta.shape.size()));
       for (int64_t d : t.meta.shape) put_i64(body, d);
-      put_u64(body, static_cast<uint64_t>(t.block_ids.size()));
-      if (t.block_ids.size() != t.locations.size())
-        throw std::logic_error("manifest: block_ids/locations size mismatch");
-      for (size_t i = 0; i < t.block_ids.size(); ++i) {
-        put_u64(body, t.block_ids[i].lo);
-        put_u64(body, t.block_ids[i].hi);
-        put_u32(body, t.locations[i].segment_id);
-        put_u64(body, t.locations[i].offset);
-        put_u64(body, t.locations[i].size);
+      put_u64(body, static_cast<uint64_t>(t.blocks.size()));
+      for (const auto& b : t.blocks) {
+        body.push_back(static_cast<char>(b.kind));
+        body.push_back(static_cast<char>(b.strategy));
+        body.push_back('\0');
+        body.push_back('\0');  // pad to 4-byte alignment of the record
+        put_u64(body, b.content_id.lo);
+        put_u64(body, b.content_id.hi);
+        put_u32(body, b.loc.segment_id);
+        put_u64(body, b.loc.offset);
+        put_u64(body, b.loc.size);
+        put_u64(body, b.payload_id.lo);
+        put_u64(body, b.payload_id.hi);
+        put_u64(body, b.base_id.lo);
+        put_u64(body, b.base_id.hi);
+        put_u32(body, b.chain_depth);
+        put_u64(body, b.raw_size);
       }
     }
   }
@@ -113,7 +129,8 @@ Manifest Manifest::deserialize(const std::string& bytes) {
            reinterpret_cast<const uint8_t*>(bytes.data()) + kHeaderSize};
   uint32_t version = h.u32();
   if (version != kFormatVersion)
-    throw std::runtime_error("manifest: unsupported format version " + std::to_string(version));
+    throw std::runtime_error("manifest: unsupported format version " + std::to_string(version) +
+                             " (this build reads v" + std::to_string(kFormatVersion) + ")");
   Manifest m;
   m.seq = h.u64();
   uint64_t body_size = h.u64();
@@ -122,11 +139,12 @@ Manifest Manifest::deserialize(const std::string& bytes) {
     throw std::runtime_error("manifest: size mismatch (truncated or corrupt)");
   const uint8_t* body_p = reinterpret_cast<const uint8_t*>(bytes.data()) + kHeaderSize;
   if (XXH64(body_p, static_cast<size_t>(body_size), 0) != body_crc)
-    throw std::runtime_error("manifest: CRC mismatch (corrupt)");
+    throw std::runtime_error("manifest: checksum mismatch (corrupt)");
 
   Reader r{body_p, body_p + body_size};
   m.block_size = r.u64();
   m.next_segment_id = r.u32();
+  m.next_delta_segment_id = r.u32();
   uint32_t n_cp = r.u32();
   m.checkpoints.resize(n_cp);
   for (auto& cp : m.checkpoints) {
@@ -143,14 +161,19 @@ Manifest Manifest::deserialize(const std::string& bytes) {
       t.meta.shape.resize(n_dims);
       for (uint64_t i = 0; i < n_dims; ++i) t.meta.shape[i] = r.i64();
       uint64_t n_blocks = r.u64();
-      t.block_ids.resize(n_blocks);
-      t.locations.resize(n_blocks);
-      for (uint64_t i = 0; i < n_blocks; ++i) {
-        t.block_ids[i].lo = r.u64();
-        t.block_ids[i].hi = r.u64();
-        t.locations[i].segment_id = r.u32();
-        t.locations[i].offset = r.u64();
-        t.locations[i].size = r.u64();
+      t.blocks.resize(n_blocks);
+      for (auto& b : t.blocks) {
+        b.kind = r.u8();
+        b.strategy = r.u8();
+        r.p += 2;  // skip 2 padding bytes (part of the uniform record)
+        b.content_id = r.block_id();
+        b.loc.segment_id = r.u32();
+        b.loc.offset = r.u64();
+        b.loc.size = r.u64();
+        b.payload_id = r.block_id();
+        b.base_id = r.block_id();
+        b.chain_depth = r.u32();
+        b.raw_size = r.u64();
       }
     }
   }

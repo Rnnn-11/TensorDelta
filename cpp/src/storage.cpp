@@ -75,8 +75,8 @@ struct FdGuard {
 };
 }  // namespace
 
-BlockStore::BlockStore(std::string root)
-    : root_(std::move(root)), blocks_dir_(root_ + "/blocks") {
+BlockStore::BlockStore(std::string root, const std::string& subdir)
+    : root_(std::move(root)), blocks_dir_(root_ + "/" + subdir) {
   ensure_dir(root_);
   ensure_dir(blocks_dir_);
 
@@ -124,16 +124,11 @@ BlockStore::BlockStore(std::string root)
         std::memcpy(&lo, eh, 8);
         std::memcpy(&hi, eh + 8, 8);
         std::memcpy(&size, eh + 16, 8);
-        std::vector<uint8_t> payload(size);
-        if (size > 0 && !read_exact(fd, payload.data(), size, off)) { off = entry_off; break; }
+        // Header-only scan: payloads are verified against their BlockId at
+        // read time (get_block), so corruption surfaces on use, not on open.
+        // (pread below ignores the file position; `off` tracks the offset.)
+        off += size;
         BlockId id{lo, hi};
-        BlockId actual = hash_block(payload.data(), static_cast<size_t>(size));
-        if (!(actual == id)) {
-          // Corrupt payload mid-file: refuse silently continuing.
-          ::close(fd);
-          throw std::runtime_error("segment " + path + ": payload hash mismatch at offset " +
-                                   std::to_string(entry_off));
-        }
         BlockLocation loc;
         loc.segment_id = seg;
         loc.offset = entry_off + kEntryHeaderSize;
@@ -177,6 +172,7 @@ BlockStore::PutStats BlockStore::put_blocks(const std::vector<BlockId>& ids,
     throw std::invalid_argument("put_blocks: array length mismatch");
 
   PutStats stats;
+  stats.status.resize(ids.size(), 0);
   std::lock_guard<std::mutex> lk(mu_);
 
   int fd = ::open(segment_path(blocks_dir_, cur_segment_).c_str(), O_WRONLY | O_CREAT | O_APPEND,
@@ -215,6 +211,7 @@ BlockStore::PutStats BlockStore::put_blocks(const std::vector<BlockId>& ids,
       ::close(rfd);
       if (ok && std::memcmp(stored.data(), payload, static_cast<size_t>(size)) == 0) {
         ++stats.blocks_dedup;
+        stats.status[i] = 1;
         continue;  // deduplicated, nothing to write
       }
       // Content addressing requires: equal hash <=> equal bytes. If bytes
@@ -239,6 +236,7 @@ BlockStore::PutStats BlockStore::put_blocks(const std::vector<BlockId>& ids,
     index_.emplace(id, loc);
 
     ++stats.blocks_new;
+    stats.status[i] = 0;
     stats.bytes_written += size + kEntryHeaderSize;
   }
 
@@ -254,6 +252,23 @@ BlockStore::PutStats BlockStore::put_blocks(const std::vector<BlockId>& ids,
 void BlockStore::register_location(const BlockId& id, BlockLocation loc) {
   std::lock_guard<std::mutex> lk(mu_);
   index_.emplace(id, std::move(loc));
+}
+
+bool BlockStore::probe(const BlockId& id, const uint8_t* payload, uint64_t size) {
+  std::lock_guard<std::mutex> lk(mu_);
+  auto it = index_.find(id);
+  if (it == index_.end()) return false;
+  int rfd = ::open(segment_path(blocks_dir_, it->second.segment_id).c_str(), O_RDONLY);
+  if (rfd < 0) throw_errno("open segment for probe", errno);
+  std::vector<uint8_t> stored(static_cast<size_t>(size));
+  uint64_t ro = it->second.offset;
+  bool ok = read_exact(rfd, stored.data(), static_cast<size_t>(size), ro);
+  ::close(rfd);
+  if (!ok) throw_errno("probe read", errno);
+  if (std::memcmp(stored.data(), payload, static_cast<size_t>(size)) != 0)
+    throw std::runtime_error("probe: 128-bit hash collision suspected for id " + id.hex() +
+                             " (bytes differ but hashes match)");
+  return true;
 }
 
 const BlockLocation* BlockStore::find(const BlockId& id) const {
