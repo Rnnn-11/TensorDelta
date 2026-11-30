@@ -1,2 +1,7 @@
 mode,step,train_thread_ms,durable_ms,total_bytes,verify
-pipeline,0,8.5871,8.58829,16843160,FAIL
+pipeline,0,58.9626,58.9631,134286360,OK
+pipeline,1,53.4578,53.4598,2162760,OK
+pipeline,2,53.6169,53.6205,2162760,OK
+pipeline,3,951.773,951.779,2162760,OK
+pipeline,4,139.669,139.674,2162760,OK
+pipeline,5,156.159,156.165,2162760,OK

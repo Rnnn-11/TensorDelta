@@ -1,0 +1,31 @@
+model: 17.02M params (68.1 MiB fp32)
+
+per-checkpoint:
+name,save_s,loss
+init,0.0000,0.0000
+step_002,6.8456,2.3467
+step_004,7.1749,2.3201
+step_006,7.1707,2.2939
+step_008,7.1502,2.3799
+step_010,7.2462,2.3883
+step_012,7.2351,2.3405
+step_014,7.5124,2.3683
+step_016,7.0727,2.3757
+step_018,7.1185,2.3832
+step_020,7.3135,2.2944
+
+space: 11 checkpoints x 68.1 MiB = 749 MiB logical; store on disk = 532.8 MiB (71.1% of logical)
+
+verify:
+  init: BYTE-EXACT
+  step_002: BYTE-EXACT
+  step_004: BYTE-EXACT
+  step_006: BYTE-EXACT
+  step_008: BYTE-EXACT
+  step_010: BYTE-EXACT
+  step_012: BYTE-EXACT
+  step_014: BYTE-EXACT
+  step_016: BYTE-EXACT
+  step_018: BYTE-EXACT
+  step_020: BYTE-EXACT
+bench_torch PASS

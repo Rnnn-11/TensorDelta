@@ -45,11 +45,16 @@ def load_into_model(store, model, checkpoint):
             if key not in restored:
                 raise TensorDeltaError(f"checkpoint misses tensor '{key}'")
             t = restored[key].to(dtype=val.dtype, device=val.device)
-            if tuple(t.shape) != tuple(val.shape):
-                raise TensorDeltaError(
-                    f"shape mismatch for '{key}': checkpoint "
-                    f"{tuple(t.shape)} vs model {tuple(val.shape)}"
-                )
+            if t.shape != val.shape:
+                # 0-dim tensors are stored as (1,) by the SDK; accept any
+                # numel-consistent shape difference and reshape back.
+                if t.numel() == val.numel():
+                    t = t.reshape(val.shape)
+                else:
+                    raise TensorDeltaError(
+                        f"shape mismatch for '{key}': checkpoint "
+                        f"{tuple(t.shape)} vs model {tuple(val.shape)}"
+                    )
             new_state[key] = t
         else:
             new_state[key] = val

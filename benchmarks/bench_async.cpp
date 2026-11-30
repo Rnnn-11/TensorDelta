@@ -71,7 +71,7 @@ int main(int argc, char** argv) {
     std::vector<uint8_t> w = gen(wbytes, 1);
     std::vector<uint8_t> bias = gen(bias_bytes, 2);
     std::mt19937 rng(42);
-    std::vector<std::vector<uint8_t>> w_snaps;
+    std::vector<std::vector<uint8_t>> w_snaps, b_snaps;
 
     std::vector<std::pair<AsyncWriter::Handle, double>> pending;
 
@@ -84,6 +84,7 @@ int main(int argc, char** argv) {
         std::memcpy(bias.data(), bd.data(), bias.size());
       }
       w_snaps.push_back(w);
+      b_snaps.push_back(bias);
       auto wt = make_tensor("weight", w);
       auto bt = make_tensor("bias", bias);
 
@@ -112,7 +113,7 @@ int main(int argc, char** argv) {
       auto restored = engine.restore(r.checkpoint_id);
       bool ok = restored.size() == 2 &&
                 std::memcmp(restored[0].bytes.data(), w_snaps.back().data(), wbytes) == 0 &&
-                std::memcmp(restored[1].bytes.data(), bias.data(), bias.size()) == 0;
+                std::memcmp(restored[1].bytes.data(), b_snaps.back().data(), bias.size()) == 0;
       std::cout << mode << "," << step << "," << train_ms << "," << durable_ms << ","
                 << r.bytes_written + r.delta.delta_bytes_written << "," << (ok ? "OK" : "FAIL")
                 << "\n";
@@ -128,7 +129,7 @@ int main(int argc, char** argv) {
         auto restored = engine.restore(r.checkpoint_id);
         bool ok = restored.size() == 2 &&
                   std::memcmp(restored[0].bytes.data(), w_snaps[i].data(), wbytes) == 0 &&
-                  std::memcmp(restored[1].bytes.data(), bias.data(), bias.size()) == 0;
+                  std::memcmp(restored[1].bytes.data(), b_snaps[i].data(), bias.size()) == 0;
         std::cout << mode << "," << i << "," << pending[i].second << ","
                   << pending[i].second + dur << ","
                   << r.bytes_written + r.delta.delta_bytes_written << ","
