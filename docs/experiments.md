@@ -159,6 +159,32 @@ Workload-Aware 方向（不同组件应采用不同策略）。
 **诚实边界**：进程崩溃 ≠ 断电。fsync/rename 语义的正确性由代码审计与
 上述一致性测试支撑，但真实掉电持久性需要专用硬件验证，本实验不能证明。
 
+## 实验 9：长期运行内存稳定性验收（新增，1000+ checkpoint）
+
+**验收问题**：Round 5 修复（终态释放载荷 + 删除中央注册表）是否真正
+消除了长期运行下的内存累积？
+
+**协议**：queue_depth ∈ {1, 2, 4}，各连续保存 **1000 个 checkpoint**
+（固定 4 MiB TensorBuffer，确定性字节翻转可低成本重放预期内容），
+每次保存采样 VmRSS / VmHWM / outstanding_；保存后**全部 1000 个版本
+逐字节恢复校验**。测量口径自校验（解析失败即断言失败）。
+
+**实测结果**（原始数据 results/longrun_memory_d{1,2,4}.csv，
+曲线 results/figures/longrun_memory.png）：
+
+| queue_depth | RSS 斜率 (KB/checkpoint) | 泄漏特征值 (KB/checkpoint) | VmHWM (MB) | 结论 |
+|---:|---:|---:|---:|---|
+| 1 | 1.30 | 4096 | ~22 MB | 无泄漏（残余 = Manifest/索引固有增长） |
+| 2 | 0.04 | 4096 | ~26 MB | 无泄漏 |
+| 4 | 0.56 | 4096 | ~32 MB | 无泄漏 |
+
+- `outstanding_` 全程 ≤ queue_depth（逐采样断言）；
+- 全部 12190 项断言通过，1000 × 3 个版本恢复逐字节一致；
+- 失败任务（30 次，磁盘只读注入）释放载荷与容量槽，RSS 增量 < 32 MiB
+  阈值；
+- 拷贝失败（~4 EiB 张量触发 bad_alloc）正确释放预留槽，writer 保持
+  可用。
+
 ## 孤儿块 GC（新增）
 
 打开存储时，按已提交 Manifest 收集全部引用位置（Full 内容位置 +

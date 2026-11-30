@@ -284,3 +284,18 @@
 **测试：** 全部 11 套 C++（342 项）+ 3 套 Python 通过。
 
 **预计耗时**：约 2 小时（累计约 52 小时 / 60 小时）。
+
+## 2026-11-30 第五轮 5.1：长期运行内存稳定性验收（1000+ checkpoint）
+
+- 新增 td_test_longrun_memory（queue_depth 1/2/4 × 1000 checkpoint ×
+  4 MiB，确定性内容重放验证，/proc 采样 RSS/VmHWM，CSV + 曲线图）。
+- 过程中修复测量口径 bug（/proc 前缀比较 7 字符 vs 6 字符导致读数
+  恒为 -1，验收曾虚假通过——修正后重测）与 copyfail 场景 checkpoint
+  计数断言。
+- **真实验收数据**：RSS 斜率 0.04–1.30 KB/checkpoint（泄漏特征
+  4096 KB/checkpoint），`outstanding_` ≤ depth 恒成立，3000 个版本
+  全部逐字节恢复；失败任务与拷贝失败路径均正确释放内存与容量槽。
+- **ThreadSanitizer 0 竞争**；全部 11 套测试 + 3 套 Python 通过。
+- 曲线图：results/figures/longrun_memory.png。
+
+**预计耗时**：约 2 小时（累计约 52.5 小时 / 60 小时）。
