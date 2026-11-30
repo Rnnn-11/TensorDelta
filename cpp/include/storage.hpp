@@ -1,0 +1,80 @@
+// TensorDelta - storage.hpp
+// Segment files holding block payloads, and the block location index.
+//
+// On-disk segment format (little-endian, format v1):
+//   header: magic "TDSG" | u32 format_version | u32 reserved
+//   entries, back to back:
+//     u64 id_lo | u64 id_hi | u64 payload_size | payload bytes
+//
+// Blocks are append-only within a segment. Integrity is verified on read by
+// re-hashing the payload and comparing against the stored BlockId.
+#pragma once
+
+#include "hash.hpp"
+
+#include <cstdint>
+#include <cstdio>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace td {
+
+// Where a block lives on disk.
+struct BlockLocation {
+  uint32_t segment_id = 0;
+  uint64_t offset = 0;  // byte offset of the payload within the segment file
+  uint64_t size = 0;
+};
+
+class BlockStore {
+ public:
+  // root/  layout: <root>/blocks/seg_%08u.tds
+  explicit BlockStore(std::string root);
+  ~BlockStore();
+  BlockStore(const BlockStore&) = delete;
+  BlockStore& operator=(const BlockStore&) = delete;
+
+  // Write block payloads (append). Deduplicates via the in-memory index:
+  // hash hit is confirmed with a full byte comparison before reusing.
+  // Returns (stored_bytes_written, blocks_deduplicated).
+  struct PutStats {
+    uint64_t bytes_written = 0;
+    uint64_t blocks_new = 0;
+    uint64_t blocks_dedup = 0;
+  };
+  PutStats put_blocks(const std::vector<BlockId>& ids,
+                      const std::vector<const uint8_t*>& payloads,
+                      const std::vector<uint64_t>& sizes);
+
+  // Read a block by location into `out` (resized). Verifies the payload
+  // hashes back to `id`; throws std::runtime_error on mismatch or I/O error.
+  void get_block(const BlockId& id, const BlockLocation& loc,
+                 std::vector<uint8_t>& out) const;
+
+  // Register a location learned from a manifest (used at recovery).
+  void register_location(const BlockId& id, BlockLocation loc);
+
+  const BlockLocation* find(const BlockId& id) const;
+
+  // Roll the current segment so a new save starts a fresh file (called at
+  // checkpoint commit time; keeps segments aligned with checkpoints).
+  void seal_segment();
+
+  uint32_t segment_count() const;
+
+ private:
+
+  std::string root_;
+  std::string blocks_dir_;
+  mutable std::mutex mu_;                 // guards writer state below
+  uint32_t next_segment_id_ = 0;
+  uint32_t cur_segment_ = 0;
+  std::unordered_map<BlockId, BlockLocation, BlockIdHasher> index_;
+  // per-segment append FILE* cache
+  std::unordered_map<uint32_t, void*> append_handles_;
+};
+
+}  // namespace td
