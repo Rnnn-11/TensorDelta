@@ -22,7 +22,7 @@ XOR 差分的性质：
 
 ## 3. 编码策略
 
-设块大小为 `n`。对 `delta_raw` 有四种候选表示：
+设块大小为 `n`。对 `delta_raw` 有五种候选表示：
 
 | 策略 | 编码 | 恢复路径 | 适用场景 |
 |---|---|---|---|
@@ -30,6 +30,7 @@ XOR 差分的性质：
 | `xor+zstd` | `zstd(delta_raw)` | 解压 + XOR | 差分有大尺度重复结构 |
 | `xor+sparse` | 非零游程列表 `(off,len,bytes)*` | 稀疏还原 + XOR | 少数字节被改动 |
 | `xor+sparse+zstd` | `zstd(sparse(delta_raw))` | 解压 + 稀疏还原 + XOR | 游程表本身可压缩 |
+| `xor+wordvarint` | 连续字 XOR + varint（FPC 启发的简化实现，非经典 FPC） | 逐字 varint 还原 + XOR | 字间差值幅度小（尾数漂移） |
 
 稀疏格式：`[u32 n_runs]` + 每游程 `[u64 off][u32 len][len 字节]`；
 被 <16 字节零间隙分隔的游程会合并（`sparse_gap` 参数）。

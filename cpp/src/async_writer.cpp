@@ -15,6 +15,13 @@ struct AsyncWriter::Job {
   std::atomic<int> state{kQueued};
   SaveResult result;
   std::string error;
+
+  // Unified state predicates — every state check in this file goes through
+  // these, so a comparison-direction slip cannot recur.
+  static bool is_durable(int s) { return s == kDurable; }
+  static bool is_failed(int s) { return s == kFailed; }
+  static bool is_terminal(int s) { return s == kDurable || s == kFailed; }
+  static bool is_pending(int s) { return s == kQueued || s == kRunning; }
 };
 
 uint64_t AsyncWriter::Handle::seq() const { return job_->seq; }
@@ -58,7 +65,11 @@ AsyncWriter::Handle AsyncWriter::stage(const std::string& name,
 
   {
     std::unique_lock<std::mutex> lk(mu_);
-    while (queue_.size() >= cfg_.queue_depth && !stopping_) {
+    // Capacity bound: outstanding_ counts every staged-but-not-terminal job,
+    // including the one the worker is currently writing. This makes
+    // queue_depth an exact bound on unfinished checkpoints (double buffering
+    // at depth 2), rather than a queue-slot count that could be exceeded.
+    while (outstanding_ >= cfg_.queue_depth && !stopping_) {
       if (timeout_ms > 0) {
         auto deadline = std::chrono::steady_clock::now() +
                         std::chrono::milliseconds(timeout_ms);
@@ -70,13 +81,14 @@ AsyncWriter::Handle AsyncWriter::stage(const std::string& name,
         // Unbounded backpressure. Note: wait_until(time_point::max()) is NOT
         // a safe substitute — internal timeout conversion can overflow on
         // some platforms and degrade into a busy spin.
-        cv_push_.wait(lk, [&] { return queue_.size() < cfg_.queue_depth || stopping_; });
+        cv_push_.wait(lk, [&] { return outstanding_ < cfg_.queue_depth || stopping_; });
       }
     }
     if (stopping_) throw std::runtime_error("stage: writer is stopping");
     job->seq = next_seq_++;
     all_.emplace(job->seq, job);
     queue_.push_back(job);
+    ++outstanding_;
   }
   cv_push_.notify_all();  // a slot freed for other producers; wake worker via same cv
 
@@ -92,15 +104,17 @@ SaveResult AsyncWriter::await(const Handle& h) {
   auto it = all_.find(h.seq());
   if (it == all_.end()) throw std::runtime_error("await: unknown handle");
   auto job = it->second;
-  cv_done_.wait(lk, [&] { return job->state.load() >= Job::kDurable; });
-  if (job->state.load() == Job::kFailed) throw std::runtime_error("async save failed: " + job->error);
+  cv_done_.wait(lk, [&] { return Job::is_terminal(job->state.load()); });
+  if (Job::is_failed(job->state.load()))
+    throw std::runtime_error("async save failed: " + job->error);
   return job->result;
 }
 
 bool AsyncWriter::durable(const Handle& h) const {
   std::lock_guard<std::mutex> lk(mu_);
   auto it = all_.find(h.seq());
-  return it != all_.end() && it->second->state.load() >= Job::kDurable;
+  if (it == all_.end()) return false;
+  return Job::is_durable(it->second->state.load());  // FAILED is NOT durable
 }
 
 void AsyncWriter::drain() {
@@ -108,7 +122,7 @@ void AsyncWriter::drain() {
   if (all_.empty()) return;
   cv_idle_.wait(lk, [this] {
     for (auto& [seq, job] : all_)
-      if (job->state.load() < Job::kDurable) return false;
+      if (Job::is_pending(job->state.load())) return false;
     return true;
   });
 }
@@ -117,7 +131,7 @@ size_t AsyncWriter::in_flight() const {
   std::lock_guard<std::mutex> lk(mu_);
   size_t n = 0;
   for (auto& [seq, job] : all_)
-    if (job->state.load() < Job::kDurable) ++n;
+    if (Job::is_pending(job->state.load())) ++n;
   return n;
 }
 
@@ -141,10 +155,12 @@ void AsyncWriter::worker_loop() {
       job->result = engine_.save(job->name, datas);
       std::lock_guard<std::mutex> lk(mu_);
       job->state.store(Job::kDurable);
+      --outstanding_;
     } catch (const std::exception& e) {
       job->error = e.what();
       std::lock_guard<std::mutex> lk(mu_);
       job->state.store(Job::kFailed);
+      --outstanding_;
     }
 
     {
@@ -153,10 +169,10 @@ void AsyncWriter::worker_loop() {
       // window (state change and notification are ordered with the check).
       std::lock_guard<std::mutex> lk(mu_);
       cv_done_.notify_all();
-      cv_push_.notify_all();  // queue slot freed
+      cv_push_.notify_all();  // capacity slot freed
       bool idle = queue_.empty();
       for (auto& [seq, j] : all_)
-        if (j->state.load() < Job::kDurable) {
+        if (Job::is_pending(j->state.load())) {
           idle = false;
           break;
         }

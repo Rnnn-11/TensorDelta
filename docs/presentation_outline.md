@@ -56,7 +56,8 @@ TensorDelta —— 面向大模型训练的张量感知无损增量 Checkpoint �
 - Check-N-Run (NSDI'22)：增量 + **有损量化**——我们严格无损 + 逐块 hash 验证
 - LowDiff (HPDC'25)：差分 checkpointing 方向最近的论文——我们的差异：
   块级 5 候选自适应决策（文献多为固定格式）
-- FPC/FCBench：无损浮点压缩 1.2–2×——我们实现的第 5 候选 xor+fpc 借鉴此路线
+- FPC/FCBench：无损浮点压缩 1.2–2×——我们实现的第 5 候选 xor+wordvarint
+  借鉴此路线（简化预测编码，与经典 FPC 明确区分）
 - 一句话：文献在规模和分布式上领先；我们在无损语义下的自适应机制组合
 
 ## P11 优化历程（工程能力的证明）
@@ -71,12 +72,12 @@ TensorDelta —— 面向大模型训练的张量感知无损增量 Checkpoint �
 - 连续对齐更新下块大小不敏感；散布更新才能体现小块优势
 - 共享服务器背景负载 → 绝对延迟含噪声（横向对比同时段同负载）
 - io_uring 未实现（POSIX 先行，接口已预留）
-- 真实 SGD 负载上 xor+zstd 仍优于 xor+fpc（fpc 候选按数据特征自动落选，
+- 真实 SGD 负载上 xor+zstd 仍优于 xor+wordvarint（wordvarint 候选按数据特征自动落选，
   机制有效但该数据集上无增益——如实报告）
 
 ## P13 总结与展望
 - 交付：可运行系统 + 可复现实验 + 232 项断言的测试体系
-- 已完成：SIMD 稀疏扫描 / xor+fpc 第 5 候选 / fsync 批量化 / 基块缓存
+- 已完成：SIMD 稀疏扫描 / xor+wordvarint 第 5 候选 / fsync 批量化 / 基块缓存
 - 展望：多目标决策（时间+空间）/ io_uring 后端 / 分布式多副本 /
   与 FSSpec/HuggingFace 生态集成 / 更大规模真实模型验证
 

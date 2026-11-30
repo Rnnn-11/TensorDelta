@@ -35,7 +35,11 @@
 namespace td {
 
 struct AsyncConfig {
-  size_t queue_depth = 2;  // bounded queue capacity (= double buffering)
+  // Maximum number of OUTSTANDING (staged but not yet durable/failed)
+  // checkpoints, including the one currently being written by the worker.
+  // depth = 2 is double buffering: one being persisted while the next stages.
+  // Enqueue blocks (backpressure) once this bound is reached.
+  size_t queue_depth = 2;
 };
 
 class AsyncWriter {
@@ -67,12 +71,16 @@ class AsyncWriter {
   // Block until the job is durable or failed. Throws on failure.
   SaveResult await(const Handle& h);
 
-  // Non-blocking durability poll.
+  // Non-blocking durability poll. True ONLY for successfully persisted
+  // jobs; a failed job reports false (check the error via await).
   bool durable(const Handle& h) const;
 
   // Wait until every staged job is durable/failed.
   void drain();
 
+  // Number of staged-but-not-yet-terminal jobs (queued + running). Bounded
+  // by AsyncConfig::queue_depth minus... exactly: this never exceeds
+  // queue_depth because stage() blocks before enqueueing past the bound.
   size_t in_flight() const;
 
  private:
@@ -82,11 +90,12 @@ class AsyncWriter {
   AsyncConfig cfg_;
 
   mutable std::mutex mu_;
-  std::condition_variable cv_push_;   // producer waits when queue full
+  std::condition_variable cv_push_;   // producer waits when at capacity
   std::condition_variable cv_done_;   // awaiters wait for completion
-  std::condition_variable cv_idle_;   // drain waits for empty queue
+  std::condition_variable cv_idle_;   // drain waits for all-terminal
   std::deque<std::shared_ptr<Job>> queue_;
   std::map<uint64_t, std::shared_ptr<Job>> all_;  // seq -> job (await/poll)
+  size_t outstanding_ = 0;  // staged-but-not-terminal jobs (<= queue_depth)
   uint64_t next_seq_ = 1;
   bool stopping_ = false;
   std::thread worker_;

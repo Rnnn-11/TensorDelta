@@ -21,7 +21,7 @@ const char* delta_strategy_name(DeltaStrategy s) {
     case DeltaStrategy::kZstd: return "xor+zstd";
     case DeltaStrategy::kSparse: return "xor+sparse";
     case DeltaStrategy::kSparseZstd: return "xor+sparse+zstd";
-    case DeltaStrategy::kFpc: return "xor+fpc";
+    case DeltaStrategy::kWordVarint: return "xor+wordvarint";
   }
   return "?";
 }
@@ -145,8 +145,8 @@ DeltaDecision encode_delta(const uint8_t* A, const uint8_t* B, size_t n,
     }
   }
   if (try_fpc) {
-    auto [pay, ms] = timed("fpc", [&] { return fpc_encode(delta_raw.data(), n); });
-    cands.push_back({DeltaStrategy::kFpc, pay.size(),
+    auto [pay, ms] = timed("fpc", [&] { return wordvarint_encode(delta_raw.data(), n); });
+    cands.push_back({DeltaStrategy::kWordVarint, pay.size(),
                      static_cast<double>(pay.size() * 1.2 + n), ms, std::move(pay)});
   }
   // kFull: payload empty, size n, restore cost n, encode cost 0.
@@ -193,8 +193,8 @@ std::vector<uint8_t> decode_delta(DeltaStrategy s, const uint8_t* A, size_t n,
       d = sparse_decode(sp.data(), sp.size(), n);
       break;
     }
-    case DeltaStrategy::kFpc:
-      d = fpc_decode(enc, enc_n, n);
+    case DeltaStrategy::kWordVarint:
+      d = wordvarint_decode(enc, enc_n, n);
       break;
     case DeltaStrategy::kFull:
     default:
