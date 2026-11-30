@@ -31,19 +31,20 @@ struct BlockLocation {
 
 class BlockStore {
  public:
-  // root/  layout: <root>/blocks/seg_%08u.tds
-  explicit BlockStore(std::string root);
+  // Layout: <root>/<subdir>/seg_%08u.tds
+  BlockStore(std::string root, const std::string& subdir = "blocks");
   ~BlockStore();
   BlockStore(const BlockStore&) = delete;
   BlockStore& operator=(const BlockStore&) = delete;
 
   // Write block payloads (append). Deduplicates via the in-memory index:
   // hash hit is confirmed with a full byte comparison before reusing.
-  // Returns (stored_bytes_written, blocks_deduplicated).
+  // status[i] is 0 when block i was newly stored, 1 when deduplicated.
   struct PutStats {
     uint64_t bytes_written = 0;
     uint64_t blocks_new = 0;
     uint64_t blocks_dedup = 0;
+    std::vector<uint8_t> status;
   };
   PutStats put_blocks(const std::vector<BlockId>& ids,
                       const std::vector<const uint8_t*>& payloads,
@@ -53,6 +54,11 @@ class BlockStore {
   // hashes back to `id`; throws std::runtime_error on mismatch or I/O error.
   void get_block(const BlockId& id, const BlockLocation& loc,
                  std::vector<uint8_t>& out) const;
+
+  // Returns true if the block's content is already stored (hash hit
+  // confirmed by full byte comparison). Read-only; never writes.
+  // A hash hit with differing bytes is a hard error (collision guard).
+  bool probe(const BlockId& id, const uint8_t* payload, uint64_t size);
 
   // Register a location learned from a manifest (used at recovery).
   void register_location(const BlockId& id, BlockLocation loc);

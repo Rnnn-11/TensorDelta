@@ -32,6 +32,8 @@ target_compile_definitions(xxhash INTERFACE XXH_INLINE_ALL)
 add_library(tensordelta_core STATIC
   cpp/src/hash.cpp
   cpp/src/block.cpp
+  cpp/src/codec.cpp
+  cpp/src/delta.cpp
   cpp/src/manifest.cpp
   cpp/src/storage.cpp
   cpp/src/engine.cpp
@@ -55,10 +57,25 @@ target_link_libraries(td_test_storage PRIVATE tensordelta_core)
 add_executable(td_test_engine cpp/tests/test_engine.cpp)
 target_link_libraries(td_test_engine PRIVATE tensordelta_core)
 
+add_executable(td_test_codec cpp/tests/test_codec.cpp)
+target_link_libraries(td_test_codec PRIVATE tensordelta_core)
+
+add_executable(td_test_delta cpp/tests/test_delta.cpp)
+target_link_libraries(td_test_delta PRIVATE tensordelta_core)
+
+add_executable(td_test_delta_engine cpp/tests/test_delta_engine.cpp)
+target_link_libraries(td_test_delta_engine PRIVATE tensordelta_core)
+
 # --- Demo ---
 add_executable(demo_mvp cpp/tests/demo_mvp.cpp)
 target_link_libraries(demo_mvp PRIVATE tensordelta_core)
 
+add_executable(demo_delta cpp/tests/demo_delta.cpp)
+target_link_libraries(demo_delta PRIVATE tensordelta_core)
+
 # --- Benchmarks ---
 add_executable(bench_baseline benchmarks/baseline.cpp)
 target_link_libraries(bench_baseline PRIVATE tensordelta_core)
+
+add_executable(bench_delta benchmarks/bench_delta.cpp)
+target_link_libraries(bench_delta PRIVATE tensordelta_core)

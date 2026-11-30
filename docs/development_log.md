@@ -52,3 +52,47 @@
   未来版本加 GC）。
 
 **预计耗时**：约 5 小时（累计约 6.5 小时 / 60 小时）。
+
+## 2026-11-30 阶段 2：增量算法
+
+**已完成**：
+
+- `codec` 模块：Zstd 封装（含未知大小流式解压）、稀疏游程编码（gap 合并、
+  越界/截断检测）。
+- `delta` 模块：XOR 差分 + 四候选（full / xor+zstd / xor+sparse /
+  xor+sparse+zstd）自适应决策，min_gain=2% 增益门槛，编码耗时统计，
+  force_strategy 实验开关。
+- Manifest v2：块级三态记录（Full/Ref/Delta，84B 统一记录），delta segment
+  计数器，XXH64 body 校验；v1 明确拒绝。
+- Engine v2：
+  - **先决策后写入**：Ref（probe：哈希命中+全字节比较）→ Delta（自适应）→
+    Full，只有最终表示需要的字节落盘。v1 的"先写后决策"空间浪费已修正。
+  - 增量链解析恢复：递归解析 + 每层 base 哈希验证 + 最终 content 哈希校验；
+    max_chain_depth（默认 10）rebase 有界化恢复成本。
+  - BlockStore 打开改为头扫描（O(元数据)），损坏在读取时校验暴露。
+- 测试：8 套 198 项断言全部通过。新增 test_codec（14）、test_delta（15）、
+  test_delta_engine（54，覆盖任务书 6 类必测场景：相同块/少量字节变/少量
+  浮点变/大量浮点变/随机数据/12 版本长链 + 跨重开差分 + delta 载荷损坏 +
+  reshape 回退）。
+- demo_delta：4 版本（1 字节修复→sparse、5% SGD 更新→zstd、全量重随机→
+  zstd 弱增益），全部逐字节验证。
+- bench_delta：六模式（full/dedup/zstd/sparse/sparsezstd/adaptive）基准工具，
+  每步恢复验证。
+- docs/algorithms.md：算法设计与实证特性分析。
+
+**阶段 2 中发现并修复的问题**：
+
+1. BlockStore 嵌套目录 bug：delta store 在 /deltas/blocks 下创建段文件，
+   破坏目录布局预期（测试捕获）→ 构造函数加 subdir 参数。
+2. 基块为 Delta 表示时其原始字节不在 content store，下一版相同内容
+   probe 不命中 → encode_delta 抛 A==B（强制策略基准触发）→ 增加显式
+   base==B 检查，回退 Full。
+3. 构造函数全量哈希校验导致：任何损坏都让 store 无法打开 + 打开开销
+   O(全部数据) → 改为头扫描，校验移至读取时。
+
+**实证研究观察（写入 algorithms.md §4.2）**：有界区间浮点重随机化后 XOR
+并非纯随机（指数/符号位相关），zstd 仍压缩 ~8%——差分对"完全无关数据"
+的价值接近零但非零，min_gain 门槛在此类场景保证安全回退。
+
+**预计耗时**：约 8 小时（累计约 14.5 小时 / 60 小时，其中含权限故障等待时间
+未计入）。

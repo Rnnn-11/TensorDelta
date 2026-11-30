@@ -1,53 +1,88 @@
 // TensorDelta - engine.hpp
-// Phase 1 orchestration: checkpoint save (chunk -> hash -> dedup -> append ->
-// manifest commit) and checkpoint restore (read blocks -> verify -> assemble).
+// Checkpoint save/restore orchestration.
+//
+// Phase 2: adaptive delta encoding. Each block of a new checkpoint is either
+//   - Ref    : identical to an existing content block (dedup hit),
+//   - Delta  : stored as adaptively encoded XOR against the same (tensor,
+//              block index) in the previous checkpoint, subject to a chain
+//              depth cap (deeper bases are rebased to Full),
+//   - Full   : raw content block.
+// Restore resolves Delta blocks by walking the chain backwards and verifies
+// every block's content hash after reconstruction.
 #pragma once
 
+#include "delta.hpp"
 #include "manifest.hpp"
 #include "storage.hpp"
 #include "tensor.hpp"
 
-#include <optional>
 #include <string>
 #include <vector>
 
 namespace td {
 
+struct EngineParams {
+  uint64_t block_size = 1 << 20;
+  bool enable_delta = false;
+  int zstd_level = 3;
+  double min_gain = 0.02;         // delta payload must be >= 2% smaller than full
+  uint32_t max_chain_depth = 10;  // deeper deltas are rebased to Full
+  size_t sparse_gap = 16;
+  int force_strategy = -1;        // -1 = adaptive; 0..3 = force DeltaStrategy (experiments)
+};
+
+struct DeltaSaveStats {
+  uint64_t blocks_delta = 0;        // stored as encoded deltas
+  uint64_t delta_bytes_written = 0; // encoded delta payload bytes
+  uint64_t blocks_full_new = 0;     // non-dedup blocks stored as Full
+  double encode_ms = 0.0;           // total time in delta decisions
+  uint32_t max_chain_depth = 0;
+  uint64_t strategy_counts[4] = {0, 0, 0, 0};  // indexed by DeltaStrategy
+};
+
 struct SaveResult {
   uint64_t checkpoint_id = 0;
-  uint64_t logical_bytes = 0;   // sum of tensor sizes
-  uint64_t bytes_written = 0;   // actually appended to segments
-  uint64_t blocks_new = 0;
-  uint64_t blocks_dedup = 0;
+  uint64_t logical_bytes = 0;
+  uint64_t bytes_written = 0;     // new content bytes appended
+  uint64_t blocks_new = 0;        // content-store writes (Full blocks)
+  uint64_t blocks_dedup = 0;      // Ref blocks
+  DeltaSaveStats delta;
 };
 
 class Engine {
  public:
-  // Opens (or creates) a store at `root`. block_size must be > 0.
+  // Opens (or creates) a store at `root`. All params except block_size apply
+  // to new saves; existing manifests are read regardless.
+  Engine(std::string root, const EngineParams& params);
+  // Back-compat constructor: dedup-only store (delta disabled).
   Engine(std::string root, uint64_t block_size = 1u << 20);
   ~Engine();
   Engine(const Engine&) = delete;
   Engine& operator=(const Engine&) = delete;
 
-  // Save one checkpoint. Throws std::runtime_error on failure; on throw the
-  // store remains at the last committed manifest state.
   SaveResult save(const std::string& checkpoint_name,
                   const std::vector<TensorData>& tensors);
 
-  // List committed checkpoint ids (ascending).
   std::vector<CheckpointEntry> list_checkpoints() const;
 
-  // Restore a checkpoint by id. Every block is re-hashed and verified;
-  // throws on any mismatch, short read, or missing block.
+  // Restore a checkpoint by id. Every block is verified against its content
+  // hash after reconstruction; throws on any mismatch.
   std::vector<TensorBuffer> restore(uint64_t checkpoint_id) const;
 
-  uint64_t block_size() const { return block_size_; }
+  uint64_t block_size() const { return params_.block_size; }
   const std::string& root() const { return root_; }
 
  private:
+  // Reconstruct the raw bytes of one block of `tensor_name` at manifest
+  // position `cp_pos`, block index `bidx`. Memoized across the chain walk.
+  const uint8_t* resolve_block(uint32_t cp_pos, const std::string& tensor_name,
+                               uint32_t bidx, std::vector<uint8_t>& out,
+                               uint32_t& chain_walk) const;
+
   std::string root_;
-  uint64_t block_size_;
-  BlockStore store_;
+  EngineParams params_;
+  BlockStore store_;        // content segments: <root>/blocks
+  BlockStore delta_store_;  // delta payload segments: <root>/deltas
   Manifest manifest_;
 };
 

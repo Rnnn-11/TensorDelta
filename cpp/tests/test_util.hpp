@@ -49,6 +49,15 @@ inline int& checks_run() {
       ::tdtest::failures().push_back({#a " != " #b, __FILE__, __LINE__});      \
   } while (0)
 
+#define CHECK_LT(a, b)                                                         \
+  do {                                                                         \
+    ::tdtest::checks_run()++;                                                  \
+    auto va_ = (a);                                                            \
+    auto vb_ = (b);                                                            \
+    if (!(va_ < vb_))                                                          \
+      ::tdtest::failures().push_back({#a " < " #b, __FILE__, __LINE__});       \
+  } while (0)
+
 #define CHECK_THROWS(stmt)                                                     \
   do {                                                                         \
     ::tdtest::checks_run()++;                                                  \
