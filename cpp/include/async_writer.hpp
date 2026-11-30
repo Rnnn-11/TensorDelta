@@ -9,6 +9,13 @@
 // Semantics:
 //  - stage() copies tensor bytes into engine-owned buffers and returns once
 //    the copy is done. Training-thread latency = memcpy time only.
+//    SNAPSHOT SEMANTICS: the copy happens when the capacity slot is granted,
+//    possibly after blocking. Single-training-thread callers see a snapshot
+//    at call time; if OTHER threads mutate the tensors while stage() is
+//    blocked, those changes may end up in the copy. Concurrent mutators must
+//    synchronize (or use timeout_ms to bound the wait). Durability is
+//    unaffected: whatever bytes are copied are exactly what gets saved and
+//    hash-verified.
 //  - The queue is bounded: with depth 2 it double-buffers (one job being
 //    written while the next stages). Full queue blocks the staging thread
 //    (backpressure), honouring a timeout.
