@@ -36,10 +36,12 @@ TensorData[] ──分块──▶ BlockRef[] ──XXH3-128──▶ BlockId[]
      ├─ probe: 哈希命中? ──全字节比较确认──▶ Ref（不写盘）
      │
      ├─ enable_delta 且上一版本同(tensor,块号)存在?
-     │     └─ 解析基块(走增量链, 逐层哈希验证)
-     │        encode_delta: 计算 XOR, 比较 4 种编码实际大小
-     │        最优者比 full 小 ≥2% 且链深≤上限 ──▶ Delta（写差分载荷）
-     │
+     │     └─ 解析基块(走增量链, 逐层哈希验证) + 基块缓存
+     │        收集 EncodeTask ──▶ 并行编码线程池(块间独立,
+     │        encode_threads 可配) ──▶ encode_delta: 计算 XOR,
+     │        比较 5 种编码实际大小（full/zstd/sparse/sparse+zstd/
+     │        wordvarint），支持联合代价权重与预测门控
+     │        最优者比 full 小 ≥2% 且链深≤上限 ──▶ Delta（批量写差分载荷）
      └─ 否则 ──▶ Full（批量写入内容段, fsync）
                     │
      seal segment ▶ 追加 CheckpointEntry ▶ manifest.tmp

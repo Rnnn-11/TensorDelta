@@ -242,6 +242,7 @@ SaveResult Engine::save(const std::string& checkpoint_name,
 
   // --- Parallel candidate encoding (blocks are independent) ---
   {
+    auto t_enc_wall = std::chrono::steady_clock::now();
     int nt = params_.encode_threads;
     if (nt <= 0) nt = static_cast<int>(std::thread::hardware_concurrency());
     nt = std::max(1, std::min<int>(nt, static_cast<int>(tasks.size())));
@@ -299,6 +300,7 @@ SaveResult Engine::save(const std::string& checkpoint_name,
       if (eptr) std::rethrow_exception(eptr);
     }
     for (const auto& t : tasks) result.delta.encode_ms += t.dec_ms;
+    result.delta.encode_wall_ms += ms_since(t_enc_wall);
   }
 
   // --- Finalize decisions (serial) ---

@@ -79,6 +79,9 @@ target_link_libraries(td_test_async PRIVATE tensordelta_core)
 add_executable(td_test_crash_inject cpp/tests/test_crash_inject.cpp)
 target_link_libraries(td_test_crash_inject PRIVATE tensordelta_core)
 
+add_executable(td_test_thread_consistency cpp/tests/test_thread_consistency.cpp)
+target_link_libraries(td_test_thread_consistency PRIVATE tensordelta_core)
+
 # --- Demo ---
 add_executable(demo_mvp cpp/tests/demo_mvp.cpp)
 target_link_libraries(demo_mvp PRIVATE tensordelta_core)

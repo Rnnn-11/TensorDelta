@@ -58,6 +58,9 @@ struct DeltaSaveStats {
   double xor_ms = 0.0;              // delta_raw XOR computation
   double batch_put_ms = 0.0;        // content + delta batch writes incl. fsync
   double manifest_ms = 0.0;         // manifest serialize + fsync + rename
+  double encode_wall_ms = 0.0;      // WALL time of the parallel encode phase
+                                    // (encode_ms is the cumulative per-task sum,
+                                    // which exceeds wall time under parallelism)
 };
 
 struct SaveResult {
