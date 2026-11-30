@@ -135,12 +135,9 @@ SaveResult Engine::save(const std::string& checkpoint_name,
             resolve_block(static_cast<uint32_t>(prev_pos), te.meta.name,
                           static_cast<uint32_t>(bi), base_bytes, walk);
 
-            // If B equals its base, encode_delta is undefined; but B may not
-            // be in the content store (the base itself was delta-encoded), so
-            // probe missed. Represent B as Full so it becomes Ref-able.
-            if (std::memcmp(base_bytes.data(), payloads[k], be.raw_size) == 0) {
-              // fall through to Full below
-            } else {
+            // Note: base == B is handled inside encode_delta (zero-XOR sparse
+            // delta) — the base content may not be in the content store (its
+            // previous version was delta-encoded), so probe cannot Ref it.
             DeltaParams dp;
             dp.zstd_level = params_.zstd_level;
             dp.min_gain = params_.min_gain;
@@ -190,7 +187,6 @@ SaveResult Engine::save(const std::string& checkpoint_name,
               result.delta.max_chain_depth = std::max(result.delta.max_chain_depth, chain);
               handled = true;
             }
-            }  // else (base != new block)
           }
         }
         if (!handled) {

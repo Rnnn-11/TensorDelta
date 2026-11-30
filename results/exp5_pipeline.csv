@@ -1,0 +1,2 @@
+mode,step,train_thread_ms,durable_ms,total_bytes,verify
+pipeline,0,8.5871,8.58829,16843160,FAIL

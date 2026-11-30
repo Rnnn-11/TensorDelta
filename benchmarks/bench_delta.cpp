@@ -58,9 +58,11 @@ int main(int argc, char** argv) {
   size_t tensor_mib = argc > 3 ? std::stoul(argv[3]) : 128;
   int steps = argc > 4 ? std::stoi(argv[4]) : 10;
   uint64_t block_size = (argc > 5 ? std::stoul(argv[5]) : 1024) * 1024;
+  uint64_t max_chain = argc > 6 ? std::stoul(argv[6]) : 10;
 
   EngineParams p;
   p.block_size = block_size;
+  p.max_chain_depth = static_cast<uint32_t>(max_chain);
   if (mode == "full") {
     p.enable_delta = false;
   } else if (mode == "dedup") {
@@ -88,18 +90,39 @@ int main(int argc, char** argv) {
                "blocks_ref,blocks_delta,blocks_full,verify\n";
   try {
     Engine engine(root, p);
-    std::vector<uint8_t> w = gen(wbytes, 1);
-    std::vector<uint8_t> bias = gen(bias_bytes, 2);
+    // Realistic initial data: uniform floats in [-1, 1] (like init weights),
+    // not raw random bytes (which would encode NaN/inf float patterns).
+    std::vector<uint8_t> w(wbytes);
+    {
+      std::mt19937 g(1);
+      std::uniform_real_distribution<float> d(-1.0f, 1.0f);
+      float* f = reinterpret_cast<float*>(w.data());
+      for (size_t i = 0; i < wbytes / 4; ++i) f[i] = d(g);
+    }
+    std::vector<uint8_t> bias(bias_bytes);
+    {
+      std::mt19937 g(2);
+      std::uniform_real_distribution<float> d(-1.0f, 1.0f);
+      float* f = reinterpret_cast<float*>(bias.data());
+      for (size_t i = 0; i < bias_bytes / 4; ++i) f[i] = d(g);
+    }
     std::mt19937 rng(42);
     std::vector<std::vector<uint8_t>> w_snaps, b_snaps;
 
     for (int step = 0; step < steps; ++step) {
       if (step > 0) {
+        // Realistic training update: the localized region drifts by a small
+        // amount (like weights under SGD), not a random rewrite — this is
+        // exactly the regime TensorDelta's delta encoders target.
         size_t off = static_cast<size_t>(rng() % (wbytes / (2 << 20))) * (2 << 20);
-        auto region = gen(2 << 20, 1000 + step);
-        std::memcpy(w.data() + off, region.data(), region.size());
-        auto bd = gen(bias_bytes, 2000 + step);
-        std::memcpy(bias.data(), bd.data(), bias.size());
+        float* region = reinterpret_cast<float*>(w.data() + off);
+        const size_t nfloats = (2 << 20) / 4;
+        std::mt19937 rgen(1000 + step);
+        std::uniform_real_distribution<float> noise(-0.002f, 0.002f);
+        for (size_t i = 0; i < nfloats; ++i) region[i] += noise(rgen);
+        float* biasf = reinterpret_cast<float*>(bias.data());
+        std::uniform_real_distribution<float> bnoise(-0.002f, 0.002f);
+        for (size_t i = 0; i < bias_bytes / 4; ++i) biasf[i] += bnoise(rgen);
       }
       w_snaps.push_back(w);
       b_snaps.push_back(bias);
