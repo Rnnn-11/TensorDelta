@@ -19,6 +19,7 @@ enum class DeltaStrategy : uint8_t {
   kZstd = 1,       // B = A XOR zstd_dec(enc), enc = zstd(delta_raw)
   kSparse = 2,     // B = A XOR sparse_dec(enc)
   kSparseZstd = 3, // enc = zstd(sparse(delta_raw))
+  kFpc = 4,        // enc = fpc(delta_raw) (varint of consecutive-word XOR)
 };
 
 const char* delta_strategy_name(DeltaStrategy s);

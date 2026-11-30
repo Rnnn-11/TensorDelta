@@ -105,6 +105,9 @@ SaveResult Engine::save(const std::string& checkpoint_name,
 
   std::vector<BlockEntry> entries(total_blocks);
   std::vector<size_t> pending_full;      // indices to batch-write as Full
+  std::vector<std::vector<uint8_t>> pending_delta_payloads;  // batched delta writes
+  std::vector<BlockId> pending_delta_ids;
+  std::vector<size_t> pending_delta_slots;
   {
     std::vector<uint8_t> base_bytes;
     size_t k = 0;
@@ -131,9 +134,27 @@ SaveResult Engine::save(const std::string& checkpoint_name,
             prev_be = &prev_cp->tensors[it->second].blocks[bi];
 
           if (prev_be && prev_be->raw_size == be.raw_size) {
-            uint32_t walk = 0;
-            resolve_block(static_cast<uint32_t>(prev_pos), te.meta.name,
-                          static_cast<uint32_t>(bi), base_bytes, walk);
+            // Materialize the base: hit the base cache (validated by
+            // content_id, so a stale entry can never be used), otherwise
+            // walk the chain and remember the result for the next save.
+            BaseKey key{te.meta.name, static_cast<uint32_t>(bi)};
+            auto cit = base_cache_.find(key);
+            if (cit != base_cache_.end() && cit->second.content_id == prev_be->content_id) {
+              base_bytes = cit->second.bytes;
+            } else {
+              uint32_t walk = 0;
+              resolve_block(static_cast<uint32_t>(prev_pos), te.meta.name,
+                            static_cast<uint32_t>(bi), base_bytes, walk);
+              if (params_.base_cache_budget > 0) {
+                uint64_t sz = base_bytes.size();
+                if (base_cache_bytes_ + sz > params_.base_cache_budget) {
+                  base_cache_.clear();
+                  base_cache_bytes_ = 0;
+                }
+                base_cache_[key] = BaseEntry{prev_be->content_id, base_bytes};
+                base_cache_bytes_ += sz;
+              }
+            }
 
             // Note: base == B is handled inside encode_delta (zero-XOR sparse
             // delta) — the base content may not be in the content store (its
@@ -160,6 +181,8 @@ SaveResult Engine::save(const std::string& checkpoint_name,
                 } else if (s == DeltaStrategy::kSparse) {
                   dec.encoded = sparse_encode(delta_raw.data(), delta_raw.size(),
                                               {params_.sparse_gap});
+                } else if (s == DeltaStrategy::kFpc) {
+                  dec.encoded = fpc_encode(delta_raw.data(), delta_raw.size());
                 } else {
                   auto sp = sparse_encode(delta_raw.data(), delta_raw.size(),
                                           {params_.sparse_gap});
@@ -171,18 +194,18 @@ SaveResult Engine::save(const std::string& checkpoint_name,
             uint32_t chain = prev_be->kind == BlockEntry::kDelta ? prev_be->chain_depth + 1 : 1;
             if (s != DeltaStrategy::kFull && chain <= params_.max_chain_depth) {
               BlockId payload_id = hash_block(dec.encoded.data(), dec.encoded.size());
-              (void)delta_store_.put_blocks({payload_id}, {dec.encoded.data()},
-                                            {dec.encoded.size()});
-              const BlockLocation* dloc = delta_store_.find(payload_id);
-              if (!dloc) throw std::runtime_error("save: missing delta payload location");
+              // Batch the write: one put+fsync per checkpoint instead of per
+              // block. The payload must outlive this loop, so keep it here.
+              pending_delta_payloads.push_back(std::move(dec.encoded));
+              pending_delta_ids.push_back(payload_id);
+              pending_delta_slots.push_back(k);
+              result.delta.delta_bytes_written += dec.encoded_size;
               be.kind = BlockEntry::kDelta;
               be.strategy = static_cast<uint8_t>(s);
-              be.loc = *dloc;
               be.payload_id = payload_id;
               be.base_id = prev_be->content_id;
               be.chain_depth = chain;
               ++result.delta.blocks_delta;
-              result.delta.delta_bytes_written += dec.encoded.size();
               ++result.delta.strategy_counts[static_cast<size_t>(s)];
               result.delta.max_chain_depth = std::max(result.delta.max_chain_depth, chain);
               handled = true;
@@ -217,6 +240,23 @@ SaveResult Engine::save(const std::string& checkpoint_name,
       const BlockLocation* loc = store_.find(ids[pending_full[i]]);
       if (!loc) throw std::runtime_error("save: missing location for new block");
       entries[pending_full[i]].loc = *loc;
+    }
+  }
+
+  // --- Batch-write Delta payloads (one put + fsync per checkpoint) ---
+  if (!pending_delta_ids.empty()) {
+    std::vector<const uint8_t*> dpay;
+    std::vector<uint64_t> dsz;
+    dpay.reserve(pending_delta_payloads.size());
+    for (const auto& pay : pending_delta_payloads) {
+      dpay.push_back(pay.data());
+      dsz.push_back(pay.size());
+    }
+    (void)delta_store_.put_blocks(pending_delta_ids, dpay, dsz);
+    for (size_t i = 0; i < pending_delta_slots.size(); ++i) {
+      const BlockLocation* dloc = delta_store_.find(pending_delta_ids[i]);
+      if (!dloc) throw std::runtime_error("save: missing delta payload location");
+      entries[pending_delta_slots[i]].loc = *dloc;
     }
   }
 

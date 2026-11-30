@@ -174,3 +174,35 @@
   docs/presentation_outline.md（答辩 PPT 提纲）。
 - 全部代码提交至 main/dev 分支。
 - 预计耗时：约 3 小时（累计约 31.5 小时 / 60 小时）。
+
+## 2026-11-30 优化轮（应团队要求：A1+A2+A3+C1）
+
+**性能优化（全部经差分/回归测试验证）：**
+
+1. **SSE2 向量化稀疏扫描**（codec.cpp）：pcmpeqb+movemask 精确 16 字节扫描。
+   过程中发现并修复两个语义 bug（非零尾部覆盖缺失、合并循环 i 停位错误
+   导致吞并长零区）——靠"原字节循环实现作为参照 + 50 组随机密度差分
+   模糊测试"逐一对齐（65 项断言）。教训：向量化重写必须配差分测试。
+   （中间的 SWAR haszero64 版本因跨 lane 借位不精确被放弃。）
+2. **XOR 词级向量化 + 无收益候选跳过**：encode_delta 16.6→12.6 ms/MiB。
+3. **xor+fpc 第 5 编码候选**（借鉴 FPC/FCBench 文献路线）：连续字 XOR +
+   varint。低幅值字间差异数据有效（测试验证）；真实 SGD 负载上 zstd
+   仍占优（71.1% 不变）——诚实记录，决策框架按数据自动落选。
+4. **delta 写入批量化**：每 checkpoint 一次 put+fsync（原每块一次，
+   65 次 fsync/checkpoint）。真实 torch 负载保存 **7.2s → 1.5-2.4s（~4×）**。
+5. **基块缓存**：(tensor,bidx)→基块字节，content_id 校验防陈旧，
+   预算有界（默认 1 GiB）。消除重复增量链解析。
+6. 差分策略保存开销相对去重：2.3× → 1.2×。
+
+**文档：**
+
+- docs/related_work.md：与 CheckFreq (FAST'21)、Check-N-Run (NSDI'22)、
+  LowDiff (HPDC'25)、FCBench (VLDB'24) 等的对比（含能力矩阵）。
+- docs/experiments.md 更新为优化轮数据（全部重跑、全部逐字节校验）。
+- results/figures/ 图表重新生成。
+- presentation_outline.md 增加相关工作页（P10）与优化历程页（P11）。
+
+**测试：** 全部 9 套 C++（232 项）+ 3 套 Python 通过；bench_torch 11 版本
+逐字节验证。
+
+**预计耗时**：约 5 小时（累计约 36.5 小时 / 60 小时）。

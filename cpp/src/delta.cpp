@@ -21,6 +21,7 @@ const char* delta_strategy_name(DeltaStrategy s) {
     case DeltaStrategy::kZstd: return "xor+zstd";
     case DeltaStrategy::kSparse: return "xor+sparse";
     case DeltaStrategy::kSparseZstd: return "xor+sparse+zstd";
+    case DeltaStrategy::kFpc: return "xor+fpc";
   }
   return "?";
 }
@@ -53,14 +54,35 @@ DeltaDecision encode_delta(const uint8_t* A, const uint8_t* B, size_t n,
   }
 
   // Candidate payloads over delta_raw. kFull's payload is empty (B goes to
-  // the content store), so it competes via size = n below.
+  // the content store), so it competes via size = n below. XOR is word-wise
+  // (8 bytes per op) — byte semantics unchanged.
   std::vector<uint8_t> delta_raw(n);
-  for (size_t i = 0; i < n; ++i) delta_raw[i] = A[i] ^ B[i];
+  {
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+      uint64_t x;
+      std::memcpy(&x, A + i, 8);
+      uint64_t y;
+      std::memcpy(&y, B + i, 8);
+      x ^= y;
+      std::memcpy(delta_raw.data() + i, &x, 8);
+    }
+    for (; i < n; ++i) delta_raw[i] = A[i] ^ B[i];
+  }
   dec.nonzero_bytes = count_nonzero(delta_raw.data(), n);
 
   auto c_zstd = zstd_compress(delta_raw.data(), n, p.zstd_level);
   auto c_sparse = sparse_encode(delta_raw.data(), n, {p.sparse_gap});
-  auto c_sz = zstd_compress(c_sparse.data(), c_sparse.size(), p.zstd_level);
+  // Gate: compressing a sparse blob that barely shrinks is pointless — the
+  // decision would reject it anyway. Skip the second zstd pass when the
+  // sparse payload is >= 90% of the raw block.
+  std::vector<uint8_t> c_sz;
+  if (c_sparse.size() < n - n / 10) {
+    c_sz = zstd_compress(c_sparse.data(), c_sparse.size(), p.zstd_level);
+  }
+  // FPC candidate: only meaningful for whole 4-byte words (float/int32 data).
+  std::vector<uint8_t> c_fpc;
+  if (n % 4 == 0) c_fpc = fpc_encode(delta_raw.data(), n);
 
   // Metadata overhead: manifest block entry is ~64B regardless of strategy,
   // so the real decision variable is payload size vs full-block size.
@@ -68,19 +90,20 @@ DeltaDecision encode_delta(const uint8_t* A, const uint8_t* B, size_t n,
     DeltaStrategy s;
     size_t size;
   };
-  Cand cands[4] = {
+  Cand cands[5] = {
     {DeltaStrategy::kZstd, c_zstd.size()},
     {DeltaStrategy::kSparse, c_sparse.size()},
-    {DeltaStrategy::kSparseZstd, c_sz.size()},
+    {DeltaStrategy::kSparseZstd, c_sz.empty() ? SIZE_MAX : c_sz.size()},
+    {DeltaStrategy::kFpc, c_fpc.empty() ? SIZE_MAX : c_fpc.size()},
     {DeltaStrategy::kFull, n},
   };
-  const Cand* best = &cands[3];
-  for (int i = 2; i >= 0; --i)
+  const Cand* best = &cands[4];
+  for (int i = 3; i >= 0; --i)
     if (cands[i].size < best->size) best = &cands[i];
 
   // Require the minimum gain; otherwise fall back to full.
   if (static_cast<double>(best->size) > n * (1.0 - p.min_gain)) {
-    best = &cands[3];
+    best = &cands[4];
   }
 
   dec.strategy = best->s;
@@ -88,6 +111,7 @@ DeltaDecision encode_delta(const uint8_t* A, const uint8_t* B, size_t n,
     case DeltaStrategy::kZstd: dec.encoded = std::move(c_zstd); break;
     case DeltaStrategy::kSparse: dec.encoded = std::move(c_sparse); break;
     case DeltaStrategy::kSparseZstd: dec.encoded = std::move(c_sz); break;
+    case DeltaStrategy::kFpc: dec.encoded = std::move(c_fpc); break;
     case DeltaStrategy::kFull: dec.encoded.clear(); break;
   }
   dec.encoded_size = best->s == DeltaStrategy::kFull ? n : dec.encoded.size();
@@ -110,6 +134,9 @@ std::vector<uint8_t> decode_delta(DeltaStrategy s, const uint8_t* A, size_t n,
       d = sparse_decode(sp.data(), sp.size(), n);
       break;
     }
+    case DeltaStrategy::kFpc:
+      d = fpc_decode(enc, enc_n, n);
+      break;
     case DeltaStrategy::kFull:
     default:
       throw std::logic_error("decode_delta: invalid strategy");
