@@ -25,7 +25,6 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -94,7 +93,6 @@ class AsyncWriter {
   std::condition_variable cv_done_;   // awaiters wait for completion
   std::condition_variable cv_idle_;   // drain waits for all-terminal
   std::deque<std::shared_ptr<Job>> queue_;
-  std::map<uint64_t, std::shared_ptr<Job>> all_;  // seq -> job (await/poll)
   size_t outstanding_ = 0;  // staged-but-not-terminal jobs (<= queue_depth)
   uint64_t next_seq_ = 1;
   bool stopping_ = false;

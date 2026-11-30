@@ -59,9 +59,10 @@ Python/PyTorch SDK (ctypes)  →  C++ 核心引擎（分块/哈希/去重/自适
 ## 测试 / 演示 / 实验
 
 ```bash
-# C++ 单元测试（9 套，232 项断言）
+# C++ 单元测试（11 套，342 项断言）
 for t in td_test_hash td_test_block td_test_manifest td_test_storage \
-         td_test_engine td_test_codec td_test_delta td_test_delta_engine td_test_async; \
+         td_test_engine td_test_codec td_test_delta td_test_delta_engine \
+         td_test_async td_test_crash_inject td_test_thread_consistency; \
 do ./build/$t; done
 
 # 演示
