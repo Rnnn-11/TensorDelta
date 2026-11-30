@@ -136,12 +136,15 @@ SaveResult Engine::save(const std::string& checkpoint_name,
   std::vector<std::vector<uint8_t>> pending_delta_payloads;  // batched delta writes
   std::vector<BlockId> pending_delta_ids;
   std::vector<size_t> pending_delta_slots;
+  // Per-task working base for the cache-miss path (published into the cache
+  // as an immutable shared buffer).
+  std::vector<uint8_t> base_bytes;
 
   // Deferred delta decisions (parallel encode phase). decided[k]:
   // 0 = needs finalization, 1 = task created, 2 = finalized.
   struct EncodeTask {
     size_t k = 0;
-    std::vector<uint8_t> base;   // materialized base bytes (private copy)
+    std::shared_ptr<const std::vector<uint8_t>> base;  // immutable shared base
     uint64_t size = 0;
     uint32_t chain = 0;
     BlockId base_content_id;
@@ -150,11 +153,12 @@ SaveResult Engine::save(const std::string& checkpoint_name,
     DeltaStrategy forced = DeltaStrategy::kFull;
     double dec_ms = 0.0;
     DeltaDecision dec;
+    const uint8_t* base_data() const { return base->data(); }
   };
   std::vector<EncodeTask> tasks;
   std::vector<uint8_t> decided(total_blocks, 0);
+  std::shared_ptr<const std::vector<uint8_t>> base_shared;  // per-block base buffer
   {
-    std::vector<uint8_t> base_bytes;
     size_t k = 0;
     for (size_t ti = 0; ti < tensors.size(); ++ti) {
       TensorEntry& te = cp.tensors[ti];
@@ -192,26 +196,36 @@ SaveResult Engine::save(const std::string& checkpoint_name,
             BaseKey key{te.meta.name, static_cast<uint32_t>(bi)};
             auto cit = base_cache_.find(key);
             if (cit != base_cache_.end() && cit->second.content_id == prev_be->content_id) {
-              base_bytes = cit->second.bytes;
+              base_shared = cit->second.bytes;  // zero-copy: immutable shared buffer
             } else {
               uint32_t walk = 0;
+              std::vector<uint8_t> resolved;
               resolve_block(static_cast<uint32_t>(prev_pos), te.meta.name,
-                            static_cast<uint32_t>(bi), base_bytes, walk);
+                            static_cast<uint32_t>(bi), resolved, walk);
               if (params_.base_cache_budget > 0) {
-                uint64_t sz = base_bytes.size();
+                uint64_t sz = resolved.size();
                 if (base_cache_bytes_ + sz > params_.base_cache_budget) {
                   base_cache_.clear();
                   base_cache_bytes_ = 0;
                 }
-                base_cache_[key] = BaseEntry{prev_be->content_id, base_bytes};
+                // Publish once; the task and future saves share this buffer.
+                auto published = std::make_shared<const std::vector<uint8_t>>(
+                    std::move(resolved));
+                base_cache_[key] = BaseEntry{prev_be->content_id, published};
                 base_cache_bytes_ += sz;
+                base_shared = std::move(published);
+              } else {
+                // Cache disabled: keep the resolved bytes alive via a
+                // task-owned shared buffer (same code path as above).
+                base_shared = std::make_shared<const std::vector<uint8_t>>(
+                    std::move(resolved));
               }
             }
             result.delta.base_ms += ms_since(t_base);
 
             EncodeTask task;
             task.k = k;
-            task.base = base_bytes;  // private copy per task (parallel phase)
+            task.base = base_shared;  // immutable shared buffer, zero-copy
             task.size = be.raw_size;
             task.chain = prev_be->kind == BlockEntry::kDelta ? prev_be->chain_depth + 1 : 1;
             task.base_content_id = prev_be->content_id;
@@ -248,11 +262,12 @@ SaveResult Engine::save(const std::string& checkpoint_name,
     nt = std::max(1, std::min<int>(nt, static_cast<int>(tasks.size())));
     auto encode_one = [&](EncodeTask& t) {
       auto t0 = std::chrono::steady_clock::now();
-      t.dec = encode_delta(t.base.data(), payloads[t.k], t.size, t.dp);
+      t.dec = encode_delta(t.base_data(), payloads[t.k], t.size, t.dp);
       if (t.has_force && t.forced != t.dec.strategy) {
         // Experiment mode: force a strategy regardless of the decision.
         std::vector<uint8_t> delta_raw(t.size);
-        for (uint64_t i = 0; i < t.size; ++i) delta_raw[i] = t.base[i] ^ payloads[t.k][i];
+        for (uint64_t i = 0; i < t.size; ++i)
+          delta_raw[i] = t.base_data()[i] ^ payloads[t.k][i];
         if (t.forced == DeltaStrategy::kZstd) {
           t.dec.encoded = zstd_compress(delta_raw.data(), t.size, t.dp.zstd_level);
         } else if (t.forced == DeltaStrategy::kSparse) {

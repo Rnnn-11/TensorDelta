@@ -109,6 +109,8 @@ class Engine {
   // Materialized-base cache: (tensor, bidx) -> bytes of the block whose
   // content_id matches. Entries are validated against content_id on lookup,
   // so staleness is impossible. Guarded by state_mu_ (single save writer).
+  // Buffers are IMMUTABLE shared blocks: encode tasks reference them without
+  // copying (published-never-mutated, safe across the encode thread pool).
   struct BaseKey {
     std::string tensor;
     uint32_t bidx;
@@ -121,7 +123,7 @@ class Engine {
   };
   struct BaseEntry {
     BlockId content_id;
-    std::vector<uint8_t> bytes;
+    std::shared_ptr<const std::vector<uint8_t>> bytes;
   };
   mutable std::unordered_map<BaseKey, BaseEntry, BaseKeyHash> base_cache_;
   mutable uint64_t base_cache_bytes_ = 0;
