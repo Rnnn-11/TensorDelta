@@ -46,29 +46,16 @@ AsyncWriter::Handle AsyncWriter::stage(const std::string& name,
                                        int timeout_ms, double* stage_ms_out) {
   auto t0 = std::chrono::steady_clock::now();
 
-  // Deep-copy payloads: after stage() returns, the training thread is free to
-  // mutate its tensors.
   auto job = std::make_shared<Job>();
   job->name = name;
-  job->buffers.reserve(tensors.size());
-  for (const auto& t : tensors) {
-    TensorBuffer b;
-    b.meta = t.meta;
-    if (t.meta.nbytes > 0) {
-      if (t.data == nullptr)
-        throw std::invalid_argument("stage: tensor '" + t.meta.name + "' has null data");
-      b.bytes.resize(static_cast<size_t>(t.meta.nbytes));
-      std::memcpy(b.bytes.data(), t.data, static_cast<size_t>(t.meta.nbytes));
-    }
-    job->buffers.push_back(std::move(b));
-  }
 
+  // Reserve a capacity slot BEFORE the deep copy. This bounds total staged
+  // memory to queue_depth x checkpoint size even when several producers are
+  // blocked here: each waiting producer has not yet copied its payloads.
+  // (Copying first, as an earlier version did, let blocked producers hold a
+  // full checkpoint each — unbounded memory under contention.)
   {
     std::unique_lock<std::mutex> lk(mu_);
-    // Capacity bound: outstanding_ counts every staged-but-not-terminal job,
-    // including the one the worker is currently writing. This makes
-    // queue_depth an exact bound on unfinished checkpoints (double buffering
-    // at depth 2), rather than a queue-slot count that could be exceeded.
     while (outstanding_ >= cfg_.queue_depth && !stopping_) {
       if (timeout_ms > 0) {
         auto deadline = std::chrono::steady_clock::now() +
@@ -85,10 +72,41 @@ AsyncWriter::Handle AsyncWriter::stage(const std::string& name,
       }
     }
     if (stopping_) throw std::runtime_error("stage: writer is stopping");
+    ++outstanding_;               // reserve the slot for the copy below
     job->seq = next_seq_++;
     all_.emplace(job->seq, job);
+  }
+
+  // Deep-copy payloads OUTSIDE the lock: after stage() returns, the training
+  // thread is free to mutate its tensors; before it returns (while blocked),
+  // it must NOT read the caller's buffers.
+  try {
+    job->buffers.reserve(tensors.size());
+    for (const auto& t : tensors) {
+      TensorBuffer b;
+      b.meta = t.meta;
+      if (t.meta.nbytes > 0) {
+        if (t.data == nullptr)
+          throw std::invalid_argument("stage: tensor '" + t.meta.name + "' has null data");
+        b.bytes.resize(static_cast<size_t>(t.meta.nbytes));
+        std::memcpy(b.bytes.data(), t.data, static_cast<size_t>(t.meta.nbytes));
+      }
+      job->buffers.push_back(std::move(b));
+    }
+  } catch (...) {
+    // Release the reserved slot: this job will never reach the queue.
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      all_.erase(job->seq);
+      --outstanding_;
+    }
+    cv_push_.notify_all();
+    throw;
+  }
+
+  {
+    std::lock_guard<std::mutex> lk(mu_);
     queue_.push_back(job);
-    ++outstanding_;
   }
   cv_push_.notify_all();  // a slot freed for other producers; wake worker via same cv
 

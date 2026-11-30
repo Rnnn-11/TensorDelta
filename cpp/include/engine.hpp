@@ -41,6 +41,8 @@ struct EngineParams {
   double restore_weight = 0.0;
   double cpu_weight = 0.0;
   bool predict_mode = false;      // sample-based candidate gating before encoding
+  int encode_threads = 1;         // threads for parallel candidate encoding of
+                                  // independent blocks (1 = serial)
 };
 
 struct DeltaSaveStats {
@@ -50,6 +52,12 @@ struct DeltaSaveStats {
   double encode_ms = 0.0;           // total time in delta decisions
   uint32_t max_chain_depth = 0;
   uint64_t strategy_counts[5] = {0, 0, 0, 0, 0};  // indexed by DeltaStrategy
+  // Phase profiling (save pipeline breakdown, milliseconds):
+  double probe_ms = 0.0;            // dedup probes (hash + byte compare)
+  double base_ms = 0.0;             // base materialization (cache hit / chain walk)
+  double xor_ms = 0.0;              // delta_raw XOR computation
+  double batch_put_ms = 0.0;        // content + delta batch writes incl. fsync
+  double manifest_ms = 0.0;         // manifest serialize + fsync + rename
 };
 
 struct SaveResult {
