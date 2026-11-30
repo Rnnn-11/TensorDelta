@@ -261,3 +261,26 @@
    采用分离编译 + 手工链接 libtsan 绕过）。
 
 **预计耗时**：约 5 小时（累计约 50 小时 / 60 小时）。
+
+## 2026-11-30 第五轮：异步写入内存累积修复（响应第三轮源码审查）
+
+**P0（源码级真问题，此前未修复）：**
+
+1. `all_` 注册表 + `job->buffers` 永不释放 → 长期运行的 writer 内存
+   随 checkpoint 数量线性累积。修复：重构为无中央注册表设计——
+   Handle 自带 shared_ptr，job 终态即 `release_memory()` 释放载荷；
+   `drain()`/`in_flight()` 改用 `outstanding_` 计数（O(1)，消除
+   worker 每完成一任务的 O(历史任务) 扫描）。
+2. `stage()` 容量预留前置：先占槽再深拷贝（原实现先拷贝后等容量，
+   多生产者阻塞时各自持有整份 checkpoint 内存，无界）。
+   现在分阶段内存严格 ≤ queue_depth × checkpoint 大小。
+
+**P1：**
+
+1. README 测试清单/命令与实际同步（11 套 342 项，补 crash_inject 与
+   thread_consistency 两个二进制）。
+2. parallel_encoding_benchmark.md 单位错误修正（"1 GiB 块"→"1 MiB 块"）。
+
+**测试：** 全部 11 套 C++（342 项）+ 3 套 Python 通过。
+
+**预计耗时**：约 2 小时（累计约 52 小时 / 60 小时）。

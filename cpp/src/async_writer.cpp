@@ -22,6 +22,16 @@ struct AsyncWriter::Job {
   static bool is_failed(int s) { return s == kFailed; }
   static bool is_terminal(int s) { return s == kDurable || s == kFailed; }
   static bool is_pending(int s) { return s == kQueued || s == kRunning; }
+
+  // Memory control: tensor payloads are the dominant part of a Job. They are
+  // dead the moment the save finishes (the caller's data was copied BEFORE
+  // the job became visible; only `result` matters afterwards), so release
+  // them at the terminal transition. Long-running writers therefore do NOT
+  // accumulate payload memory across checkpoints.
+  void release_memory() {
+    buffers.clear();
+    buffers.shrink_to_fit();
+  }
 };
 
 uint64_t AsyncWriter::Handle::seq() const { return job_->seq; }
@@ -49,11 +59,10 @@ AsyncWriter::Handle AsyncWriter::stage(const std::string& name,
   auto job = std::make_shared<Job>();
   job->name = name;
 
-  // Reserve a capacity slot BEFORE the deep copy. This bounds total staged
-  // memory to queue_depth x checkpoint size even when several producers are
-  // blocked here: each waiting producer has not yet copied its payloads.
-  // (Copying first, as an earlier version did, let blocked producers hold a
-  // full checkpoint each — unbounded memory under contention.)
+  // Reserve a capacity slot BEFORE the deep copy. outstanding_ counts every
+  // staged-but-not-terminal job (including the one the worker is writing),
+  // so queue_depth is an exact bound on unfinished checkpoints AND on staged
+  // memory (queue_depth x checkpoint size), even with many producers.
   {
     std::unique_lock<std::mutex> lk(mu_);
     while (outstanding_ >= cfg_.queue_depth && !stopping_) {
@@ -65,16 +74,12 @@ AsyncWriter::Handle AsyncWriter::stage(const std::string& name,
                                    std::to_string(timeout_ms) + " ms");
         }
       } else {
-        // Unbounded backpressure. Note: wait_until(time_point::max()) is NOT
-        // a safe substitute — internal timeout conversion can overflow on
-        // some platforms and degrade into a busy spin.
         cv_push_.wait(lk, [&] { return outstanding_ < cfg_.queue_depth || stopping_; });
       }
     }
     if (stopping_) throw std::runtime_error("stage: writer is stopping");
     ++outstanding_;               // reserve the slot for the copy below
     job->seq = next_seq_++;
-    all_.emplace(job->seq, job);
   }
 
   // Deep-copy payloads OUTSIDE the lock: after stage() returns, the training
@@ -97,7 +102,6 @@ AsyncWriter::Handle AsyncWriter::stage(const std::string& name,
     // Release the reserved slot: this job will never reach the queue.
     {
       std::lock_guard<std::mutex> lk(mu_);
-      all_.erase(job->seq);
       --outstanding_;
     }
     cv_push_.notify_all();
@@ -108,7 +112,7 @@ AsyncWriter::Handle AsyncWriter::stage(const std::string& name,
     std::lock_guard<std::mutex> lk(mu_);
     queue_.push_back(job);
   }
-  cv_push_.notify_all();  // a slot freed for other producers; wake worker via same cv
+  cv_push_.notify_all();
 
   if (stage_ms_out)
     *stage_ms_out = std::chrono::duration<double, std::milli>(
@@ -118,10 +122,8 @@ AsyncWriter::Handle AsyncWriter::stage(const std::string& name,
 }
 
 SaveResult AsyncWriter::await(const Handle& h) {
+  auto job = h.ptr();
   std::unique_lock<std::mutex> lk(mu_);
-  auto it = all_.find(h.seq());
-  if (it == all_.end()) throw std::runtime_error("await: unknown handle");
-  auto job = it->second;
   cv_done_.wait(lk, [&] { return Job::is_terminal(job->state.load()); });
   if (Job::is_failed(job->state.load()))
     throw std::runtime_error("async save failed: " + job->error);
@@ -129,28 +131,20 @@ SaveResult AsyncWriter::await(const Handle& h) {
 }
 
 bool AsyncWriter::durable(const Handle& h) const {
+  auto job = h.ptr();
   std::lock_guard<std::mutex> lk(mu_);
-  auto it = all_.find(h.seq());
-  if (it == all_.end()) return false;
-  return Job::is_durable(it->second->state.load());  // FAILED is NOT durable
+  return Job::is_durable(job->state.load());  // FAILED is NOT durable
 }
 
 void AsyncWriter::drain() {
   std::unique_lock<std::mutex> lk(mu_);
-  if (all_.empty()) return;
-  cv_idle_.wait(lk, [this] {
-    for (auto& [seq, job] : all_)
-      if (Job::is_pending(job->state.load())) return false;
-    return true;
-  });
+  if (outstanding_ == 0) return;
+  cv_idle_.wait(lk, [&] { return outstanding_ == 0; });
 }
 
 size_t AsyncWriter::in_flight() const {
   std::lock_guard<std::mutex> lk(mu_);
-  size_t n = 0;
-  for (auto& [seq, job] : all_)
-    if (Job::is_pending(job->state.load())) ++n;
-  return n;
+  return outstanding_;
 }
 
 void AsyncWriter::worker_loop() {
@@ -173,11 +167,13 @@ void AsyncWriter::worker_loop() {
       job->result = engine_.save(job->name, datas);
       std::lock_guard<std::mutex> lk(mu_);
       job->state.store(Job::kDurable);
+      job->release_memory();  // payloads are dead after save; free now
       --outstanding_;
     } catch (const std::exception& e) {
       job->error = e.what();
       std::lock_guard<std::mutex> lk(mu_);
       job->state.store(Job::kFailed);
+      job->release_memory();
       --outstanding_;
     }
 
@@ -188,13 +184,7 @@ void AsyncWriter::worker_loop() {
       std::lock_guard<std::mutex> lk(mu_);
       cv_done_.notify_all();
       cv_push_.notify_all();  // capacity slot freed
-      bool idle = queue_.empty();
-      for (auto& [seq, j] : all_)
-        if (Job::is_pending(j->state.load())) {
-          idle = false;
-          break;
-        }
-      if (idle) cv_idle_.notify_all();
+      if (outstanding_ == 0) cv_idle_.notify_all();
     }
   }
 }
