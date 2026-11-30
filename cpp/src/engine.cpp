@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <set>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 
 namespace td {
@@ -135,6 +136,23 @@ SaveResult Engine::save(const std::string& checkpoint_name,
   std::vector<std::vector<uint8_t>> pending_delta_payloads;  // batched delta writes
   std::vector<BlockId> pending_delta_ids;
   std::vector<size_t> pending_delta_slots;
+
+  // Deferred delta decisions (parallel encode phase). decided[k]:
+  // 0 = needs finalization, 1 = task created, 2 = finalized.
+  struct EncodeTask {
+    size_t k = 0;
+    std::vector<uint8_t> base;   // materialized base bytes (private copy)
+    uint64_t size = 0;
+    uint32_t chain = 0;
+    BlockId base_content_id;
+    DeltaParams dp;
+    bool has_force = false;
+    DeltaStrategy forced = DeltaStrategy::kFull;
+    double dec_ms = 0.0;
+    DeltaDecision dec;
+  };
+  std::vector<EncodeTask> tasks;
+  std::vector<uint8_t> decided(total_blocks, 0);
   {
     std::vector<uint8_t> base_bytes;
     size_t k = 0;
@@ -147,13 +165,19 @@ SaveResult Engine::save(const std::string& checkpoint_name,
         be.content_id = ids[k];
         be.raw_size = sizes[k];
 
-        if (!params_.disable_dedup && store_.probe(ids[k], payloads[k], sizes[k])) {
+        auto t_probe = std::chrono::steady_clock::now();
+        bool dedup_hit =
+            !params_.disable_dedup && store_.probe(ids[k], payloads[k], sizes[k]);
+        result.delta.probe_ms += ms_since(t_probe);
+        if (dedup_hit) {
           be.kind = BlockEntry::kRef;
           ++result.blocks_dedup;
+          decided[k] = 2;  // finalized as Ref (not a Full candidate)
           continue;
         }
 
-        bool handled = false;
+        // Delta candidate decisions are deferred to the parallel encode
+        // phase; collect tasks here (serial: probe + base materialization).
         if (params_.enable_delta && !params_.disable_dedup && prev_cp) {
           auto it = prev_tensor_by_name.find(te.meta.name);
           const BlockEntry* prev_be = nullptr;
@@ -164,6 +188,7 @@ SaveResult Engine::save(const std::string& checkpoint_name,
             // Materialize the base: hit the base cache (validated by
             // content_id, so a stale entry can never be used), otherwise
             // walk the chain and remember the result for the next save.
+            auto t_base = std::chrono::steady_clock::now();
             BaseKey key{te.meta.name, static_cast<uint32_t>(bi)};
             auto cit = base_cache_.find(key);
             if (cit != base_cache_.end() && cit->second.content_id == prev_be->content_id) {
@@ -182,77 +207,141 @@ SaveResult Engine::save(const std::string& checkpoint_name,
                 base_cache_bytes_ += sz;
               }
             }
+            result.delta.base_ms += ms_since(t_base);
 
-            // Note: base == B is handled inside encode_delta (zero-XOR sparse
-            // delta) — the base content may not be in the content store (its
-            // previous version was delta-encoded), so probe cannot Ref it.
-            DeltaParams dp;
-            dp.zstd_level = params_.zstd_level;
-            dp.min_gain = params_.min_gain;
-            dp.sparse_gap = params_.sparse_gap;
-            dp.restore_weight = params_.restore_weight;
-            dp.cpu_weight = params_.cpu_weight;
-            dp.predict = params_.predict_mode;
-            auto t0 = std::chrono::steady_clock::now();
-            DeltaDecision dec = encode_delta(base_bytes.data(), payloads[k], be.raw_size, dp);
-            result.delta.encode_ms += ms_since(t0);
-
-            DeltaStrategy s = dec.strategy;
-            if (params_.force_strategy >= 0) {
-              // Experiment mode: force a strategy regardless of the decision.
-              s = static_cast<DeltaStrategy>(params_.force_strategy);
-              if (s != DeltaStrategy::kFull) {
-                std::vector<uint8_t> delta_raw(be.raw_size);
-                for (uint64_t i = 0; i < be.raw_size; ++i)
-                  delta_raw[i] = base_bytes[i] ^ payloads[k][i];
-                if (s == DeltaStrategy::kZstd) {
-                  dec.encoded = zstd_compress(delta_raw.data(), delta_raw.size(),
-                                              params_.zstd_level);
-                } else if (s == DeltaStrategy::kSparse) {
-                  dec.encoded = sparse_encode(delta_raw.data(), delta_raw.size(),
-                                              {params_.sparse_gap});
-                } else if (s == DeltaStrategy::kWordVarint) {
-                  dec.encoded = wordvarint_encode(delta_raw.data(), delta_raw.size());
-                } else {
-                  auto sp = sparse_encode(delta_raw.data(), delta_raw.size(),
-                                          {params_.sparse_gap});
-                  dec.encoded = zstd_compress(sp.data(), sp.size(), params_.zstd_level);
-                }
-              }
-            }
-
-            uint32_t chain = prev_be->kind == BlockEntry::kDelta ? prev_be->chain_depth + 1 : 1;
-            if (s != DeltaStrategy::kFull && chain <= params_.max_chain_depth) {
-              BlockId payload_id = hash_block(dec.encoded.data(), dec.encoded.size());
-              // Batch the write: one put+fsync per checkpoint instead of per
-              // block. The payload must outlive this loop, so keep it here.
-              pending_delta_payloads.push_back(std::move(dec.encoded));
-              pending_delta_ids.push_back(payload_id);
-              pending_delta_slots.push_back(k);
-              result.delta.delta_bytes_written += dec.encoded_size;
-              be.kind = BlockEntry::kDelta;
-              be.strategy = static_cast<uint8_t>(s);
-              be.payload_id = payload_id;
-              be.base_id = prev_be->content_id;
-              be.chain_depth = chain;
-              ++result.delta.blocks_delta;
-              ++result.delta.strategy_counts[static_cast<size_t>(s)];
-              result.delta.max_chain_depth = std::max(result.delta.max_chain_depth, chain);
-              handled = true;
-            }
+            EncodeTask task;
+            task.k = k;
+            task.base = base_bytes;  // private copy per task (parallel phase)
+            task.size = be.raw_size;
+            task.chain = prev_be->kind == BlockEntry::kDelta ? prev_be->chain_depth + 1 : 1;
+            task.base_content_id = prev_be->content_id;
+            task.dp.zstd_level = params_.zstd_level;
+            task.dp.min_gain = params_.min_gain;
+            task.dp.sparse_gap = params_.sparse_gap;
+            task.dp.restore_weight = params_.restore_weight;
+            task.dp.cpu_weight = params_.cpu_weight;
+            task.dp.predict = params_.predict_mode;
+            task.has_force = params_.force_strategy >= 0;
+            task.forced = params_.force_strategy >= 0
+                              ? static_cast<DeltaStrategy>(params_.force_strategy)
+                              : DeltaStrategy::kFull;
+            tasks.push_back(std::move(task));
+            decided[k] = 1;
+            continue;
           }
         }
-        if (!handled) {
-          be.kind = BlockEntry::kFull;
-          ++result.delta.blocks_full_new;
-          ++result.delta.strategy_counts[static_cast<size_t>(DeltaStrategy::kFull)];
-          pending_full.push_back(k);
-        }
+        // No delta candidate possible: store as Full.
+        be.kind = BlockEntry::kFull;
+        ++result.delta.blocks_full_new;
+        ++result.delta.strategy_counts[static_cast<size_t>(DeltaStrategy::kFull)];
+        pending_full.push_back(k);
+        decided[k] = 2;  // finalized inline
       }
     }
   }
 
+  // --- Parallel candidate encoding (blocks are independent) ---
+  {
+    int nt = params_.encode_threads;
+    if (nt <= 0) nt = static_cast<int>(std::thread::hardware_concurrency());
+    nt = std::max(1, std::min<int>(nt, static_cast<int>(tasks.size())));
+    auto encode_one = [&](EncodeTask& t) {
+      auto t0 = std::chrono::steady_clock::now();
+      t.dec = encode_delta(t.base.data(), payloads[t.k], t.size, t.dp);
+      if (t.has_force && t.forced != t.dec.strategy) {
+        // Experiment mode: force a strategy regardless of the decision.
+        std::vector<uint8_t> delta_raw(t.size);
+        for (uint64_t i = 0; i < t.size; ++i) delta_raw[i] = t.base[i] ^ payloads[t.k][i];
+        if (t.forced == DeltaStrategy::kZstd) {
+          t.dec.encoded = zstd_compress(delta_raw.data(), t.size, t.dp.zstd_level);
+        } else if (t.forced == DeltaStrategy::kSparse) {
+          t.dec.encoded = sparse_encode(delta_raw.data(), t.size, {t.dp.sparse_gap});
+        } else if (t.forced == DeltaStrategy::kWordVarint) {
+          t.dec.encoded = wordvarint_encode(delta_raw.data(), t.size);
+        } else if (t.forced == DeltaStrategy::kSparseZstd) {
+          auto sp = sparse_encode(delta_raw.data(), t.size, {t.dp.sparse_gap});
+          t.dec.encoded = zstd_compress(sp.data(), sp.size(), t.dp.zstd_level);
+        } else {
+          t.dec.encoded.clear();
+        }
+        t.dec.strategy = t.forced;
+        t.dec.encoded_size =
+            t.forced == DeltaStrategy::kFull ? t.size : t.dec.encoded.size();
+      }
+      t.dec_ms = ms_since(t0);
+    };
+    if (nt <= 1 || tasks.empty()) {
+      for (auto& t : tasks) encode_one(t);
+    } else {
+      std::vector<std::thread> pool;
+      std::exception_ptr eptr;
+      std::mutex err_mu;
+      for (int tid = 1; tid < nt; ++tid) {
+        pool.emplace_back([&, tid] {
+          try {
+            for (size_t i = static_cast<size_t>(tid); i < tasks.size();
+                 i += static_cast<size_t>(nt))
+              encode_one(tasks[i]);
+          } catch (...) {
+            std::lock_guard<std::mutex> el(err_mu);
+            if (!eptr) eptr = std::current_exception();
+          }
+        });
+      }
+      try {
+        for (size_t i = 0; i < tasks.size(); i += static_cast<size_t>(nt))
+          encode_one(tasks[i]);
+      } catch (...) {
+        std::lock_guard<std::mutex> el(err_mu);
+        if (!eptr) eptr = std::current_exception();
+      }
+      for (auto& th : pool) th.join();
+      if (eptr) std::rethrow_exception(eptr);
+    }
+    for (const auto& t : tasks) result.delta.encode_ms += t.dec_ms;
+  }
+
+  // --- Finalize decisions (serial) ---
+  for (auto& t : tasks) {
+    BlockEntry& be = entries[t.k];
+    DeltaStrategy s = t.dec.strategy;
+    if (s != DeltaStrategy::kFull && t.chain <= params_.max_chain_depth) {
+      BlockId payload_id = hash_block(t.dec.encoded.data(), t.dec.encoded.size());
+      pending_delta_payloads.push_back(std::move(t.dec.encoded));
+      pending_delta_ids.push_back(payload_id);
+      pending_delta_slots.push_back(t.k);
+      result.delta.delta_bytes_written += t.dec.encoded_size;
+      be.kind = BlockEntry::kDelta;
+      be.strategy = static_cast<uint8_t>(s);
+      be.payload_id = payload_id;
+      be.base_id = t.base_content_id;
+      be.chain_depth = t.chain;
+      ++result.delta.blocks_delta;
+      ++result.delta.strategy_counts[static_cast<size_t>(s)];
+      result.delta.max_chain_depth = std::max(result.delta.max_chain_depth, t.chain);
+    } else {
+      // Forced full or over-deep chain: store as Full.
+      be.kind = BlockEntry::kFull;
+      ++result.delta.blocks_full_new;
+      ++result.delta.strategy_counts[static_cast<size_t>(DeltaStrategy::kFull)];
+      pending_full.push_back(t.k);
+    }
+    decided[t.k] = 2;
+  }
+  for (size_t k = 0; k < total_blocks; ++k) {
+    if (!decided[k]) {
+      // Defensive: blocks skipped above (no delta path) were already handled;
+      // anything left goes to Full.
+      entries[k].kind = BlockEntry::kFull;
+      ++result.delta.blocks_full_new;
+      ++result.delta.strategy_counts[static_cast<size_t>(DeltaStrategy::kFull)];
+      pending_full.push_back(k);
+      decided[k] = 2;
+    }
+  }
+
   // --- Batch-write Full blocks ---
+  auto t_put = std::chrono::steady_clock::now();
   if (!pending_full.empty()) {
     std::vector<BlockId> pids;
     std::vector<const uint8_t*> ppay;
@@ -292,6 +381,7 @@ SaveResult Engine::save(const std::string& checkpoint_name,
       entries[pending_delta_slots[i]].loc = *dloc;
     }
   }
+  result.delta.batch_put_ms += ms_since(t_put);
 
   // --- Link entries into the checkpoint ---
   size_t k = 0;
@@ -302,6 +392,7 @@ SaveResult Engine::save(const std::string& checkpoint_name,
   }
 
   // --- Commit atomically ---
+  auto t_manifest = std::chrono::steady_clock::now();
   store_.seal_segment();
   delta_store_.seal_segment();
   manifest_.checkpoints.push_back(std::move(cp));
@@ -309,6 +400,7 @@ SaveResult Engine::save(const std::string& checkpoint_name,
   manifest_.next_delta_segment_id = delta_store_.segment_count();
   manifest_.seq = cp.id;
   manifest_.commit(manifest_path(root_));
+  result.delta.manifest_ms += ms_since(t_manifest);
 
   result.checkpoint_id = cp.id;
   return result;

@@ -134,6 +134,14 @@ int main(int argc, char** argv) {
                 << r.delta.delta_bytes_written << "," << r.blocks_dedup << ","
                 << r.delta.blocks_delta << "," << r.delta.blocks_full_new << ","
                 << (ok ? "OK" : "FAIL") << "\n";
+      // phase breakdown (profiling columns; ignored by CSV parsers that
+      // don't need them)
+      std::cout << pattern << "," << size_mib << "," << step << ",phases," << save_ms << ","
+                << restore_ms << ",probe_ms=" << r.delta.probe_ms
+                << ",base_ms=" << r.delta.base_ms
+                << ",encode_ms=" << r.delta.encode_ms
+                << ",batch_put_ms=" << r.delta.batch_put_ms
+                << ",manifest_ms=" << r.delta.manifest_ms << ",OK\n";
       if (!ok) {
         std::cerr << "VERIFICATION FAILED\n";
         return 1;
