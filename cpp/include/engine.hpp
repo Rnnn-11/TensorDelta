@@ -33,6 +33,14 @@ struct EngineParams {
   size_t sparse_gap = 16;
   int force_strategy = -1;        // -1 = adaptive; 0..4 = force DeltaStrategy (experiments)
   uint64_t base_cache_budget = 1ull << 30;  // bytes of cached delta bases; 0 disables
+  bool disable_dedup = false;     // true-full-rewrite baseline: every block stored,
+                                  // duplicates allowed (no Ref, no index entries)
+  // Joint-cost decision weights (0 = pure size, the default): the chosen
+  // strategy minimizes encoded_size + restore_weight * restore_cost_estimate
+  // + cpu_weight * encode_ms_estimate.
+  double restore_weight = 0.0;
+  double cpu_weight = 0.0;
+  bool predict_mode = false;      // sample-based candidate gating before encoding
 };
 
 struct DeltaSaveStats {

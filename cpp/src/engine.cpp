@@ -5,10 +5,14 @@
 #include "codec.hpp"
 
 #include <sys/time.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstring>
 #include <map>
+#include <cstdlib>
+#include <set>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -38,6 +42,29 @@ Engine::Engine(std::string root, const EngineParams& params)
           "Engine: store '" + root_ + "' was created with block_size=" +
           std::to_string(loaded.block_size) + ", requested " + std::to_string(params_.block_size));
     manifest_ = std::move(loaded);
+
+    // ---- orphan GC ----
+    // Collect every location referenced by the committed manifest and let
+    // each store delete files that contain none of them (crash leftovers).
+    // Runs before any writes in this process, so the manifest is exact.
+    std::set<std::pair<uint32_t, uint64_t>> ref_content, ref_delta;
+    for (const auto& cp : manifest_.checkpoints) {
+      for (const auto& t : cp.tensors) {
+        for (const auto& b : t.blocks) {
+          if (b.kind == BlockEntry::kFull)
+            ref_content.insert({b.loc.segment_id, b.loc.offset});
+          else if (b.kind == BlockEntry::kDelta)
+            ref_delta.insert({b.loc.segment_id, b.loc.offset});
+          // kRef resolves through the content index; its referenced content
+          // is the same bytes as some Full entry's location.
+        }
+      }
+    }
+    store_.gc_unreferenced(ref_content);
+    delta_store_.gc_unreferenced(ref_delta);
+    // A crash before manifest rename leaves the temp file behind; it is
+    // never referenced, so remove it at open.
+    ::unlink((manifest_path(root_) + ".tmp").c_str());
   } else {
     manifest_.block_size = params_.block_size;
   }
@@ -120,14 +147,14 @@ SaveResult Engine::save(const std::string& checkpoint_name,
         be.content_id = ids[k];
         be.raw_size = sizes[k];
 
-        if (store_.probe(ids[k], payloads[k], sizes[k])) {
+        if (!params_.disable_dedup && store_.probe(ids[k], payloads[k], sizes[k])) {
           be.kind = BlockEntry::kRef;
           ++result.blocks_dedup;
           continue;
         }
 
         bool handled = false;
-        if (params_.enable_delta && prev_cp) {
+        if (params_.enable_delta && !params_.disable_dedup && prev_cp) {
           auto it = prev_tensor_by_name.find(te.meta.name);
           const BlockEntry* prev_be = nullptr;
           if (it != prev_tensor_by_name.end() && bi < prev_cp->tensors[it->second].blocks.size())
@@ -163,6 +190,9 @@ SaveResult Engine::save(const std::string& checkpoint_name,
             dp.zstd_level = params_.zstd_level;
             dp.min_gain = params_.min_gain;
             dp.sparse_gap = params_.sparse_gap;
+            dp.restore_weight = params_.restore_weight;
+            dp.cpu_weight = params_.cpu_weight;
+            dp.predict = params_.predict_mode;
             auto t0 = std::chrono::steady_clock::now();
             DeltaDecision dec = encode_delta(base_bytes.data(), payloads[k], be.raw_size, dp);
             result.delta.encode_ms += ms_since(t0);
@@ -233,13 +263,16 @@ SaveResult Engine::save(const std::string& checkpoint_name,
       ppay.push_back(payloads[k]);
       psz.push_back(sizes[k]);
     }
-    BlockStore::PutStats ps = store_.put_blocks(pids, ppay, psz);
+    BlockStore::PutStats ps = store_.put_blocks(pids, ppay, psz, !params_.disable_dedup);
     result.blocks_new = ps.blocks_new;
     result.bytes_written = ps.bytes_written;
     for (size_t i = 0; i < pending_full.size(); ++i) {
       const BlockLocation* loc = store_.find(ids[pending_full[i]]);
-      if (!loc) throw std::runtime_error("save: missing location for new block");
-      entries[pending_full[i]].loc = *loc;
+      if (!loc && !params_.disable_dedup)
+        throw std::runtime_error("save: missing location for new block");
+      // With dedup disabled the index is bypassed; the written location comes
+      // straight from PutStats.
+      entries[pending_full[i]].loc = params_.disable_dedup ? ps.locations[i] : *loc;
     }
   }
 

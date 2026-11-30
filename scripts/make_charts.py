@@ -46,11 +46,12 @@ def summarize_mode(name):
 
 
 def fig_exp12():
-    modes = ["full", "dedup", "zstd", "sparse", "sparsezstd", "adaptive"]
+    modes = ["fullcopy", "dedup", "zstd", "sparse", "sparsezstd", "adaptive", "adaptivep"]
     labels = {
-        "full": "Full rewrite", "dedup": "Dedup only",
+        "fullcopy": "True full rewrite", "dedup": "Dedup only",
         "zstd": "XOR+Zstd", "sparse": "XOR+Sparse",
         "sparsezstd": "XOR+Sparse+Zstd", "adaptive": "Adaptive (ours)",
+        "adaptivep": "Adaptive+Predict",
     }
     stats = {m: summarize_mode(f"exp12_{m}.csv") for m in modes}
     colors = ["#999", "#6baed6", "#74c476", "#fdae6b", "#e6550d", "#d94801"]
@@ -58,7 +59,7 @@ def fig_exp12():
     # --- space ---
     fig, ax = plt.subplots(figsize=(7, 4))
     stored = [stats[m]["stored"] / 2**20 for m in modes]
-    logical = stats["full"]["logical"] / 2**20
+    logical = stats["fullcopy"]["logical"] / 2**20
     bars = ax.bar([labels[m] for m in modes], stored, color=colors)
     ax.axhline(logical, color="k", ls="--", lw=1, label=f"logical total ({logical:.0f} MiB)")
     for b, v in zip(bars, stored):

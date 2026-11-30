@@ -1,18 +1,18 @@
 	Command being timed: "build/bench_delta adaptive data/td_exp/e4_1 32 10 1024 1"
-	User time (seconds): 0.59
-	System time (seconds): 0.56
+	User time (seconds): 0.52
+	System time (seconds): 0.60
 	Percent of CPU this job got: 29%
-	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:03.92
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:03.82
 	Average shared text size (kbytes): 0
 	Average unshared data size (kbytes): 0
 	Average stack size (kbytes): 0
 	Average total size (kbytes): 0
-	Maximum resident set size (kbytes): 417084
+	Maximum resident set size (kbytes): 418444
 	Average resident set size (kbytes): 0
 	Major (requiring I/O) page faults: 0
-	Minor (reclaiming a frame) page faults: 188684
-	Voluntary context switches: 478
-	Involuntary context switches: 108
+	Minor (reclaiming a frame) page faults: 189138
+	Voluntary context switches: 682
+	Involuntary context switches: 115
 	Swaps: 0
 	File system inputs: 0
 	File system outputs: 126352
