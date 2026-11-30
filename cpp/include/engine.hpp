@@ -16,6 +16,7 @@
 #include "storage.hpp"
 #include "tensor.hpp"
 
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -71,6 +72,10 @@ class Engine {
 
   uint64_t block_size() const { return params_.block_size; }
   const std::string& root() const { return root_; }
+
+  // Engine state (manifest, stores) is guarded: save may run on a background
+  // worker while the training thread restores/lists concurrently.
+  mutable std::mutex state_mu_;
 
  private:
   // Reconstruct the raw bytes of one block of `tensor_name` at manifest

@@ -1,0 +1,129 @@
+"""ctypes binding for libtensordelta.so (C ABI, see cpp/include/c_api.hpp)."""
+
+import ctypes
+import os
+from pathlib import Path
+
+import numpy as np
+
+
+class TensorDeltaError(RuntimeError):
+    pass
+
+
+def _find_library():
+    """Locate libtensordelta.so: env override, repo build dir, or system."""
+    env = os.environ.get("TENSORDELTA_LIB")
+    if env and Path(env).exists():
+        return env
+    candidates = [
+        Path(__file__).resolve().parent.parent.parent / "build" / "libtensordelta.so",
+        Path("/usr/local/lib/libtensordelta.so"),
+        Path("/usr/lib/libtensordelta.so"),
+    ]
+    for c in candidates:
+        if c.exists():
+            return str(c)
+    raise TensorDeltaError(
+        "libtensordelta.so not found; build the project or set TENSORDELTA_LIB"
+    )
+
+
+_lib = None
+_lock_paths = {}
+
+
+def load_library():
+    global _lib
+    if _lib is not None:
+        return _lib
+    lib = ctypes.CDLL(_find_library())
+
+    lib.td_engine_open.restype = ctypes.c_void_p
+    lib.td_engine_open.argtypes = [
+        ctypes.c_char_p, ctypes.c_uint64, ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
+    ]
+    lib.td_engine_close.restype = None
+    lib.td_engine_close.argtypes = [ctypes.c_void_p]
+    lib.td_save.restype = ctypes.c_int64
+    lib.td_save.argtypes = [
+        ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_uint64),
+    ]
+    lib.td_restore_info.restype = ctypes.c_char_p
+    lib.td_restore_info.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+    lib.td_restore_info_by_name.restype = ctypes.c_char_p
+    lib.td_restore_info_by_name.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    lib.td_restore.restype = ctypes.c_int
+    lib.td_restore.argtypes = [
+        ctypes.c_void_p, ctypes.c_uint64, ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_uint64),
+    ]
+    lib.td_restore_by_name.restype = ctypes.c_int
+    lib.td_restore_by_name.argtypes = [
+        ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_uint64),
+    ]
+    lib.td_list_checkpoints.restype = ctypes.c_char_p
+    lib.td_list_checkpoints.argtypes = [ctypes.c_void_p]
+    lib.td_last_error.restype = ctypes.c_char_p
+    lib.td_free_str.restype = None
+    lib.td_free_str.argtypes = [ctypes.c_char_p]
+    lib.td_version.restype = ctypes.c_char_p
+
+    _lib = lib
+    return lib
+
+
+def check_call(lib, rc, what):
+    if rc < 0:
+        msg = lib.td_last_error()
+        msg = msg.decode("utf-8", "replace") if msg else "unknown error"
+        raise TensorDeltaError(f"{what} failed: {msg}")
+
+
+def parse_meta(meta_bytes):
+    """Wire format: name \\t dtype \\t shape(csv) \\t nbytes per line."""
+    tensors = []
+    text = meta_bytes.decode("utf-8")
+    for line in text.split("\n"):
+        if not line:
+            continue
+        parts = line.split("\t")
+        name, dtype, shape_csv, nbytes = parts[0], parts[1], parts[2], parts[3]
+        shape = tuple(int(d) for d in shape_csv.split(",")) if shape_csv else ()
+        tensors.append(
+            {
+                "name": name,
+                "dtype": dtype,
+                "shape": shape,
+                "nbytes": int(nbytes),
+            }
+        )
+    return tensors
+
+
+def build_meta(tensors):
+    """tensors: list of dicts with name/dtype/shape (nbytes optional)."""
+    lines = []
+    for t in tensors:
+        shape_csv = ",".join(str(d) for d in t["shape"])
+        nbytes = t.get("nbytes", 0)
+        lines.append(f"{t['name']}\t{t['dtype']}\t{shape_csv}\t{nbytes}")
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def np_dtype_from_str(dtype_str):
+    m = {
+        "float32": np.float32, "float64": np.float64, "float16": np.float16,
+        "int8": np.int8, "int16": np.int16, "int32": np.int32, "int64": np.int64,
+        "uint8": np.uint8, "uint16": np.uint16, "uint32": np.uint32,
+        "uint64": np.uint64, "bool": np.bool_,
+    }
+    if dtype_str not in m:
+        raise TensorDeltaError(f"unsupported dtype for numpy round-trip: {dtype_str}")
+    return m[dtype_str]
+
+
+def dtype_str_from_np(np_dtype):
+    return np.dtype(np_dtype).name  # matches the mapping above

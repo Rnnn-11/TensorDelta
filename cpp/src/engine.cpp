@@ -53,6 +53,7 @@ Engine::~Engine() = default;
 
 SaveResult Engine::save(const std::string& checkpoint_name,
                         const std::vector<TensorData>& tensors) {
+  std::lock_guard<std::mutex> lk(state_mu_);
   SaveResult result;
 
   // --- Split and hash all blocks ---
@@ -244,7 +245,10 @@ SaveResult Engine::save(const std::string& checkpoint_name,
   return result;
 }
 
-std::vector<CheckpointEntry> Engine::list_checkpoints() const { return manifest_.checkpoints; }
+std::vector<CheckpointEntry> Engine::list_checkpoints() const {
+  std::lock_guard<std::mutex> lk(state_mu_);
+  return manifest_.checkpoints;
+}
 
 const uint8_t* Engine::resolve_block(uint32_t cp_pos, const std::string& tensor_name,
                                      uint32_t bidx, std::vector<uint8_t>& out,
@@ -298,6 +302,7 @@ const uint8_t* Engine::resolve_block(uint32_t cp_pos, const std::string& tensor_
 }
 
 std::vector<TensorBuffer> Engine::restore(uint64_t checkpoint_id) const {
+  std::lock_guard<std::mutex> lk(state_mu_);
   auto it = std::find_if(manifest_.checkpoints.begin(), manifest_.checkpoints.end(),
                          [checkpoint_id](const CheckpointEntry& c) { return c.id == checkpoint_id; });
   if (it == manifest_.checkpoints.end())

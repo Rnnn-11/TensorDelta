@@ -45,8 +45,8 @@ Python/PyTorch SDK  →  C++ 核心引擎（分块/哈希/去重/XOR差分/自�
 
 - [x] 阶段 0：环境检查（`docs/environment_report.md`）
 - [x] 阶段 1：基础存储 MVP（分块/去重/Manifest/恢复，103 项断言 + 基线基准）
-- [ ] 阶段 2：XOR 增量算法与自适应编码
-- [ ] 阶段 3：异步写入
+- [x] 阶段 2：XOR 增量算法与自适应编码（8 套 198 项断言，docs/algorithms.md）
+- [ ] 阶段 3：异步写入（进行中：AsyncWriter + 有界队列 + 崩溃恢复测试）
 - [ ] 阶段 4：PyTorch 集成
 - [ ] 阶段 5：性能实验
 - [ ] 阶段 6：竞赛交付
