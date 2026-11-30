@@ -1,0 +1,7 @@
+mode,step,save_ms,restore_ms,logical_bytes,content_bytes,delta_bytes,blocks_ref,blocks_delta,blocks_full,verify
+sparsezstd,0,355.323,15.3726,16842752,16843160,0,0,0,17,OK
+sparsezstd,1,313.116,16.4103,16842752,0,2162818,14,3,0,OK
+sparsezstd,2,404.594,16.8005,16842752,2097200,2162818,12,3,2,OK
+sparsezstd,3,420.284,15.4992,16842752,2097200,2162818,12,3,2,OK
+sparsezstd,4,421.592,15.4962,16842752,2097200,2162818,12,3,2,OK
+sparsezstd,5,380.184,16.9162,16842752,2097200,2162829,12,3,2,OK

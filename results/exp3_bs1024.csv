@@ -1,0 +1,7 @@
+mode,step,save_ms,restore_ms,logical_bytes,content_bytes,delta_bytes,blocks_ref,blocks_delta,blocks_full,verify
+adaptive,0,362.579,12.6453,16842752,16843160,0,0,0,17,OK
+adaptive,1,198.832,10.7783,16842752,2162760,0,14,0,3,OK
+adaptive,2,180.595,9.31898,16842752,2162760,0,14,0,3,OK
+adaptive,3,189.035,11.1138,16842752,2162760,0,14,0,3,OK
+adaptive,4,179.589,10.8584,16842752,2162760,0,14,0,3,OK
+adaptive,5,191.978,10.7825,16842752,2162760,0,14,0,3,OK

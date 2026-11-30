@@ -34,11 +34,23 @@ std::vector<uint8_t> xor_buffers(const uint8_t* A, const uint8_t* B, size_t n) {
 DeltaDecision encode_delta(const uint8_t* A, const uint8_t* B, size_t n,
                            const DeltaParams& p) {
   if (n == 0) throw std::invalid_argument("encode_delta: empty block");
-  if (std::memcmp(A, B, n) == 0)
-    throw std::invalid_argument("encode_delta: A == B (should have been deduplicated)");
-
   auto t0 = std::chrono::steady_clock::now();
   DeltaDecision dec;
+
+  if (std::memcmp(A, B, n) == 0) {
+    // A == B: zero XOR. Valid and useful — the previous version's content may
+    // only exist as a delta payload (not Ref-able), so represent the new
+    // block as a delta against it. Sparse encoding of an all-zero vector is
+    // a handful of bytes.
+    SparseParams sp{p.sparse_gap};
+    std::vector<uint8_t> zeros(n, 0);
+    dec.strategy = DeltaStrategy::kSparse;
+    dec.encoded = sparse_encode(zeros.data(), n, sp);
+    dec.encoded_size = dec.encoded.size();
+    dec.nonzero_bytes = 0;
+    dec.encode_ms = ms_since(t0);
+    return dec;
+  }
 
   // Candidate payloads over delta_raw. kFull's payload is empty (B goes to
   // the content store), so it competes via size = n below.

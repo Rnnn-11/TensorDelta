@@ -1,0 +1,7 @@
+mode,step,save_ms,restore_ms,logical_bytes,content_bytes,delta_bytes,blocks_ref,blocks_delta,blocks_full,verify
+dedup,0,1082.55,13.1404,16842752,16843160,0,0,0,17,OK
+dedup,1,720.453,11.9309,16842752,2162760,0,14,0,3,OK
+dedup,2,445.02,12.8308,16842752,2162760,0,14,0,3,OK
+dedup,3,206.994,12.1066,16842752,2162760,0,14,0,3,OK
+dedup,4,224.793,13.4342,16842752,2162760,0,14,0,3,OK
+dedup,5,220.901,22.8413,16842752,2162760,0,14,0,3,OK

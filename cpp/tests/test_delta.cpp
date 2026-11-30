@@ -74,9 +74,17 @@ static void test_compressible_delta_uses_zstd() {
   CHECK(std::memcmp(B2.data(), B.data(), B.size()) == 0);
 }
 
-static void test_identical_rejected() {
+static void test_identical_zero_delta() {
+  // A == B used to be rejected (dedup's job), but blocks whose previous
+  // version is delta-encoded cannot be Ref'd, so a zero-XOR delta is the
+  // correct representation: tiny sparse payload, exact roundtrip.
   auto A = gen(1024, 21);
-  CHECK_THROWS(encode_delta(A.data(), A.data(), A.size(), {}));
+  DeltaDecision d = encode_delta(A.data(), A.data(), A.size(), {});
+  CHECK_EQ(d.strategy, DeltaStrategy::kSparse);
+  CHECK_LT(d.encoded_size, size_t(32));
+  CHECK_EQ(d.nonzero_bytes, uint64_t(0));
+  auto B = decode_delta(d.strategy, A.data(), A.size(), d.encoded.data(), d.encoded.size());
+  CHECK(std::memcmp(B.data(), A.data(), A.size()) == 0);
 }
 
 static void test_min_gain_gate() {
@@ -108,7 +116,7 @@ int main() {
     test_few_float_changes();
     test_dense_random_data_falls_back_to_full();
     test_compressible_delta_uses_zstd();
-    test_identical_rejected();
+    test_identical_zero_delta();
     test_min_gain_gate();
     test_strategy_names();
   });
