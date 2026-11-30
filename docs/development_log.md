@@ -134,3 +134,43 @@
    曾掩盖进度）。
 
 **预计耗时**：约 6 小时（累计约 20.5 小时 / 60 小时）。
+
+## 2026-11-30 阶段 4：PyTorch 集成
+
+- C ABI 共享库（libtensordelta.so）：引擎打开/关闭、零拷贝张量指针数组保存、
+  恢复到调用方缓冲、按名/按 id 查询、thread-local 错误、TSV 张量线格式。
+- Python SDK：Store（支持 nn.Module / torch 字典 / numpy 字典）、
+  torch_adapter（设备/精度往返，含 bfloat16 的 uint16 视角方案）、
+  checkpoint 多版本助手。
+- tests/test_basic.py、test_integrity.py 通过；python/examples/pytorch_demo.py：
+  真实训练 5 步、3 个 checkpoint、恢复初始版本逐参数逐字节一致。
+- 修复：0 维张量（BN 的 num_batches_tracked）保存规约 (1,) 与模型 shape ()
+  的比较 → 元素数一致时重塑回模型形状。
+- 预计耗时：约 4 小时（累计约 24.5 小时 / 60 小时）。
+
+## 2026-11-30 阶段 5：性能实验
+
+- scripts/run_experiments.sh：机器状态记录（meta.txt）+ /usr/bin/time -v
+  CPU/内存指标 + 全部 CSV 落盘 results/；QUICK 冒烟模式。
+- 工作负载升级为真实化：均匀浮点初始化 + SGD 式噪声漂移（±0.002）。
+- 实验数据（详见 docs/experiments.md，全部逐字节校验 OK）：
+  - 实验 1+2：10 版本 1340 MiB 逻辑 → 全量 10.9%、自适应 10.6%（最优），
+    强制 Sparse 无收益验证了自适应必要性；保存 CPU ~2.3× 换 3.6% 增量写入。
+  - 实验 3：连续对齐更新下块大小不影响空间；4 MiB 块恢复延迟 +55%。
+  - 实验 4：链深 1→10 恢复延迟 33→75 ms，近似线性，rebase 机制必要。
+  - 实验 5：异步使训练线程延迟 243.9→57.5 ms（4.2×），持久化语义不变；
+    流水线受背压限速（诚实记录）。
+  - 实验 6：真实 PyTorch 17M 参数模型 × 11 checkpoint，磁盘 71.1%，
+    全部逐字节验证；保存 ~7.2 s/版本（稀疏编码 CPU 成本，如实记录）。
+  - 整包 zstd 对照实测：92.21%（8% 收益），远逊去重+差分。
+- 修复：bench_async pipeline 验证比较了被后续步骤覆盖的 bias 缓冲
+  （基准 bug），改为快照比较；matplotlib 安装（清华镜像）。
+- 预计耗时：约 4 小时（累计约 28.5 小时 / 60 小时）。
+
+## 2026-11-30 阶段 6：竞赛交付
+
+- docs/architecture.md（分层架构图 + 关键设计决策表）、docs/experiments.md
+  （实验分析）、results/figures/（5 张实验图）、README 终稿、
+  docs/presentation_outline.md（答辩 PPT 提纲）。
+- 全部代码提交至 main/dev 分支。
+- 预计耗时：约 3 小时（累计约 31.5 小时 / 60 小时）。

@@ -1,22 +1,21 @@
-date: 2026-11-30T14:50:02+08:00
+date: 2026-11-30T14:55:58+08:00
 host: Linux 8701 5.15.0-139-generic #149~20.04.1-Ubuntu SMP Wed Apr 16 08:29:56 UTC 2025 x86_64 x86_64 x86_64 GNU/Linux
 cpu: Model name:                           AMD EPYC 7313 16-Core Processor
-mem_available_g: 285
-loadavg: 15.09 12.01 8.97 14/3453 674284
+mem_available_g: 281
+loadavg: 18.68 15.17 11.29 19/3509 697053
 disk: 2.9T free on /data5
-mode: QUICK smoke test (not for reporting)
-	User time (seconds): 0.20 	System time (seconds): 0.13 	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:02.95 	Maximum resident set size (kbytes): 136388  <- exp12_full
-	User time (seconds): 0.20 	System time (seconds): 0.13 	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:03.18 	Maximum resident set size (kbytes): 136384  <- exp12_dedup
-	User time (seconds): 0.27 	System time (seconds): 0.18 	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:02.53 	Maximum resident set size (kbytes): 140304  <- exp12_zstd
-	User time (seconds): 0.27 	System time (seconds): 0.18 	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:02.74 	Maximum resident set size (kbytes): 140084  <- exp12_sparse
-	User time (seconds): 0.28 	System time (seconds): 0.16 	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:02.60 	Maximum resident set size (kbytes): 142580  <- exp12_sparsezstd
-	User time (seconds): 0.23 	System time (seconds): 0.14 	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:01.71 	Maximum resident set size (kbytes): 136600  <- exp12_adaptive
-	User time (seconds): 0.23 	System time (seconds): 0.12 	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:01.54 	Maximum resident set size (kbytes): 135968  <- exp3_bs256
-	User time (seconds): 0.24 	System time (seconds): 0.13 	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:01.58 	Maximum resident set size (kbytes): 136332  <- exp3_bs1024
-	User time (seconds): 0.31 	System time (seconds): 0.14 	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:02.19 	Maximum resident set size (kbytes): 151644  <- exp3_bs4096
-	User time (seconds): 0.38 	System time (seconds): 0.33 	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:02.02 	Maximum resident set size (kbytes): 272648  <- exp4_chain1
-	User time (seconds): 0.40 	System time (seconds): 0.37 	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:02.41 	Maximum resident set size (kbytes): 272548  <- exp4_chain2
-	User time (seconds): 0.38 	System time (seconds): 0.38 	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:02.13 	Maximum resident set size (kbytes): 272576  <- exp4_chain5
-	User time (seconds): 0.38 	System time (seconds): 0.30 	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:02.08 	Maximum resident set size (kbytes): 272600  <- exp4_chain10
-	User time (seconds): 0.21 	System time (seconds): 0.12 	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:01.76 	Maximum resident set size (kbytes): 138056  <- exp5_sync
-	User time (seconds): 0.26 	System time (seconds): 0.19 	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:01.61 	Maximum resident set size (kbytes): 256544  <- exp5_async
+	User time (seconds): 0.99 	System time (seconds): 1.92 	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:05.53 	Maximum resident set size (kbytes): 1578848  <- exp12_full
+	User time (seconds): 0.99 	System time (seconds): 2.13 	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:05.28 	Maximum resident set size (kbytes): 1578692  <- exp12_dedup
+	User time (seconds): 2.13 	System time (seconds): 1.87 	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:08.13 	Maximum resident set size (kbytes): 1583372  <- exp12_zstd
+	User time (seconds): 1.85 	System time (seconds): 1.89 	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:07.78 	Maximum resident set size (kbytes): 1581820  <- exp12_sparse
+	User time (seconds): 2.23 	System time (seconds): 1.97 	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:08.39 	Maximum resident set size (kbytes): 1584996  <- exp12_sparsezstd
+	User time (seconds): 1.88 	System time (seconds): 2.11 	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:07.94 	Maximum resident set size (kbytes): 1584756  <- exp12_adaptive
+	User time (seconds): 1.96 	System time (seconds): 2.19 	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:12.30 	Maximum resident set size (kbytes): 1583312  <- exp3_bs256
+	User time (seconds): 1.90 	System time (seconds): 2.23 	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:08.67 	Maximum resident set size (kbytes): 1584588  <- exp3_bs1024
+	User time (seconds): 2.49 	System time (seconds): 2.39 	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:08.76 	Maximum resident set size (kbytes): 1598208  <- exp3_bs4096
+	User time (seconds): 0.66 	System time (seconds): 0.66 	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:05.09 	Maximum resident set size (kbytes): 404160  <- exp4_chain1
+	User time (seconds): 0.81 	System time (seconds): 0.67 	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:05.80 	Maximum resident set size (kbytes): 404008  <- exp4_chain2
+	User time (seconds): 1.14 	System time (seconds): 0.66 	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:06.53 	Maximum resident set size (kbytes): 404052  <- exp4_chain5
+	User time (seconds): 1.31 	System time (seconds): 0.67 	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:06.33 	Maximum resident set size (kbytes): 404376  <- exp4_chain10
+	User time (seconds): 1.26 	System time (seconds): 1.41 	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:04.71 	Maximum resident set size (kbytes): 1054944  <- exp5_sync
+	User time (seconds): 1.28 	System time (seconds): 1.71 	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:04.82 	Maximum resident set size (kbytes): 1843876  <- exp5_async
