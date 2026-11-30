@@ -16,8 +16,10 @@
 #include "storage.hpp"
 #include "tensor.hpp"
 
+#include <cstdint>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace td {
@@ -29,7 +31,8 @@ struct EngineParams {
   double min_gain = 0.02;         // delta payload must be >= 2% smaller than full
   uint32_t max_chain_depth = 10;  // deeper deltas are rebased to Full
   size_t sparse_gap = 16;
-  int force_strategy = -1;        // -1 = adaptive; 0..3 = force DeltaStrategy (experiments)
+  int force_strategy = -1;        // -1 = adaptive; 0..4 = force DeltaStrategy (experiments)
+  uint64_t base_cache_budget = 1ull << 30;  // bytes of cached delta bases; 0 disables
 };
 
 struct DeltaSaveStats {
@@ -38,7 +41,7 @@ struct DeltaSaveStats {
   uint64_t blocks_full_new = 0;     // non-dedup blocks stored as Full
   double encode_ms = 0.0;           // total time in delta decisions
   uint32_t max_chain_depth = 0;
-  uint64_t strategy_counts[4] = {0, 0, 0, 0};  // indexed by DeltaStrategy
+  uint64_t strategy_counts[5] = {0, 0, 0, 0, 0};  // indexed by DeltaStrategy
 };
 
 struct SaveResult {
@@ -83,6 +86,26 @@ class Engine {
   const uint8_t* resolve_block(uint32_t cp_pos, const std::string& tensor_name,
                                uint32_t bidx, std::vector<uint8_t>& out,
                                uint32_t& chain_walk) const;
+
+  // Materialized-base cache: (tensor, bidx) -> bytes of the block whose
+  // content_id matches. Entries are validated against content_id on lookup,
+  // so staleness is impossible. Guarded by state_mu_ (single save writer).
+  struct BaseKey {
+    std::string tensor;
+    uint32_t bidx;
+    bool operator==(const BaseKey& o) const { return bidx == o.bidx && tensor == o.tensor; }
+  };
+  struct BaseKeyHash {
+    size_t operator()(const BaseKey& k) const {
+      return std::hash<std::string>()(k.tensor) * 1315423911u + k.bidx;
+    }
+  };
+  struct BaseEntry {
+    BlockId content_id;
+    std::vector<uint8_t> bytes;
+  };
+  mutable std::unordered_map<BaseKey, BaseEntry, BaseKeyHash> base_cache_;
+  mutable uint64_t base_cache_bytes_ = 0;
 
   std::string root_;
   EngineParams params_;

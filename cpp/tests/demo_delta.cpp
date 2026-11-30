@@ -41,8 +41,8 @@ bool bytes_equal(const TensorBuffer& b, const std::vector<uint8_t>& ref) {
 
 std::string strategy_counts_str(const SaveResult& r) {
   std::string s;
-  const char* names[4] = {"full", "zstd", "sparse", "sparse+zstd"};
-  for (int i = 0; i < 4; ++i)
+  const char* names[5] = {"full", "zstd", "sparse", "sparse+zstd", "fpc"};
+  for (int i = 0; i < 5; ++i)
     if (r.delta.strategy_counts[i] > 0) {
       if (!s.empty()) s += ", ";
       s += std::string(names[i]) + "=" + std::to_string(r.delta.strategy_counts[i]);

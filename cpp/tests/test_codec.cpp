@@ -71,6 +71,90 @@ static void test_sparse_all_zero_and_all_nonzero() {
   CHECK(std::memcmp(d1.data(), nz.data(), nz.size()) == 0);
 }
 
+static void test_sparse_nonzero_tail() {
+  // Regression: a nonzero run extending to the very end (no trailing zero)
+  // must be fully covered by the encoding. The vectorized scanner once
+  // dropped this tail (decode mismatch at exactly the gap boundary).
+  std::vector<uint8_t> delta(300, 0);
+  std::mt19937 rng(9);
+  for (size_t i = 100; i < 300; ++i) delta[i] = static_cast<uint8_t>(rng());
+  auto enc = sparse_encode(delta.data(), delta.size(), {16});
+  auto dec = sparse_decode(enc.data(), enc.size(), delta.size());
+  CHECK(std::memcmp(dec.data(), delta.data(), delta.size()) == 0);
+}
+
+// Differential fuzz: the original byte-loop reference implementation, kept
+// here to pin the vectorized scanner's exact semantics.
+static std::vector<uint8_t> sparse_encode_ref(const uint8_t* delta, size_t n,
+                                              const SparseParams& p) {
+  struct Run {
+    uint64_t off;
+    uint32_t len;
+  };
+  std::vector<Run> runs;
+  size_t i = 0;
+  while (i < n) {
+    if (delta[i] == 0) {
+      ++i;
+      continue;
+    }
+    size_t start = i;
+    while (i < n && delta[i] != 0) ++i;
+    runs.push_back({start, static_cast<uint32_t>(i - start)});
+    while (i + p.gap < n) {
+      bool any_nonzero = false;
+      for (size_t j = i; j < i + p.gap; ++j)
+        if (delta[j] != 0) {
+          any_nonzero = true;
+          break;
+        }
+      if (!any_nonzero) break;
+      size_t j = i;
+      while (j < n && delta[j] == 0) ++j;
+      if (j >= n) break;
+      while (j < n && delta[j] != 0) ++j;
+      runs.back().len = static_cast<uint32_t>(j - runs.back().off);
+      i = j;
+    }
+  }
+  std::vector<uint8_t> out;
+  auto pu32 = [&](uint32_t v) { out.insert(out.end(), reinterpret_cast<uint8_t*>(&v), reinterpret_cast<uint8_t*>(&v) + 4); };
+  auto pu64 = [&](uint64_t v) { out.insert(out.end(), reinterpret_cast<uint8_t*>(&v), reinterpret_cast<uint8_t*>(&v) + 8); };
+  pu32(static_cast<uint32_t>(runs.size()));
+  for (const Run& r : runs) {
+    pu64(r.off);
+    pu32(r.len);
+    out.insert(out.end(), delta + r.off, delta + r.off + r.len);
+  }
+  return out;
+}
+
+static void test_sparse_fuzz_vs_reference() {
+  std::mt19937 rng(2026);
+  for (int trial = 0; trial < 50; ++trial) {
+    size_t n = 1 + rng() % 5000;              // varied sizes incl. < 8 (word edge)
+    double density = (trial % 5) / 4.0;        // 0% .. 100% nonzero
+    size_t gap = 1 + (rng() % 64);
+    std::vector<uint8_t> delta(n, 0);
+    for (size_t i = 0; i < n; ++i) {
+      double r = static_cast<double>(rng()) / UINT32_MAX;
+      if (r < density) delta[i] = static_cast<uint8_t>(rng());
+    }
+    SparseParams p{gap};
+    auto got = sparse_encode(delta.data(), n, p);
+    auto want = sparse_encode_ref(delta.data(), n, p);
+    if (!(got == want)) {
+      // Report trial number for triage, then fail the check.
+      std::printf("  fuzz trial %d: n=%zu density=%.2f gap=%zu MISMATCH (got %zu, want %zu)\n",
+                  trial, n, density, gap, got.size(), want.size());
+      CHECK(got == want);
+      continue;
+    }
+    auto dec = sparse_decode(got.data(), got.size(), n);
+    CHECK(std::memcmp(dec.data(), delta.data(), n) == 0);
+  }
+}
+
 static void test_sparse_corruption_throws() {
   std::vector<uint8_t> delta(1024, 0);
   delta[100] = 0xFF;
@@ -85,6 +169,45 @@ static void test_sparse_corruption_throws() {
   CHECK_THROWS(sparse_decode(trunc.data(), trunc.size(), delta.size()));
 }
 
+static void test_fpc_roundtrip() {
+  // Low-magnitude word deltas: varint should shrink 4-byte words.
+  std::vector<uint8_t> data(100 * 4, 0);
+  std::mt19937 rng(11);
+  uint32_t v = 0;
+  for (size_t i = 0; i < 100; ++i) {
+    v ^= (rng() % 256);  // tiny xor deltas
+    std::memcpy(data.data() + i * 4, &v, 4);
+  }
+  auto enc = fpc_encode(data.data(), data.size());
+  CHECK_LT(enc.size(), data.size() / 2);
+  auto dec = fpc_decode(enc.data(), enc.size(), data.size());
+  CHECK(std::memcmp(dec.data(), data.data(), data.size()) == 0);
+  // tail bytes (n % 4) round-trip too
+  std::vector<uint8_t> odd = data;
+  odd.push_back(0xAB);
+  odd.push_back(0xCD);
+  odd.push_back(0xEF);
+  auto enc2 = fpc_encode(odd.data(), odd.size());
+  auto dec2 = fpc_decode(enc2.data(), enc2.size(), odd.size());
+  CHECK(std::memcmp(dec2.data(), odd.data(), odd.size()) == 0);
+}
+
+static void test_fpc_worst_case() {
+  // Random data: varint expands ~1.25x; decode must still be exact.
+  auto data = gen(1000, 77);
+  auto enc = fpc_encode(data.data(), data.size());
+  auto dec = fpc_decode(enc.data(), enc.size(), data.size());
+  CHECK(std::memcmp(dec.data(), data.data(), data.size()) == 0);
+}
+
+static void test_fpc_corruption_throws() {
+  std::vector<uint8_t> data(64, 0);
+  auto enc = fpc_encode(data.data(), data.size());
+  std::vector<uint8_t> trunc(enc.begin(), enc.begin() + enc.size() - 1);
+  CHECK_THROWS(fpc_decode(trunc.data(), trunc.size(), data.size()));
+  CHECK_THROWS(fpc_decode(enc.data(), enc.size() + 4, data.size()));
+}
+
 int main() {
   int rc = 0;
   rc |= run_suite("test_codec", [] {
@@ -93,6 +216,11 @@ int main() {
     test_zstd_decompress_any();
     test_sparse_roundtrip();
     test_sparse_all_zero_and_all_nonzero();
+    test_sparse_nonzero_tail();
+    test_sparse_fuzz_vs_reference();
+    test_fpc_roundtrip();
+    test_fpc_worst_case();
+    test_fpc_corruption_throws();
     test_sparse_corruption_throws();
   });
   return rc;

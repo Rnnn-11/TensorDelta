@@ -35,6 +35,16 @@ std::vector<uint8_t> sparse_encode(const uint8_t* delta, size_t n, const SparseP
 // Throws std::runtime_error if the encoding is malformed or overruns.
 std::vector<uint8_t> sparse_decode(const uint8_t* enc, size_t n, size_t expected_size);
 
+// --- FPC-style predictor codec (xor-of-consecutive-words + varint) ---
+// Treats the buffer as little-endian uint32 words and encodes
+// x_i = word_i XOR word_{i-1} (word_{-1} = 0) as 7-bit varints — values that
+// change only in their low bytes (e.g. float deltas confined to the
+// mantissa) cost 1-3 bytes instead of 4. Tail bytes (n % 4) are copied raw.
+// Worst case ~1.25x expansion on random data; the adaptive decision takes
+// care of that. Requires a decode with the exact original size.
+std::vector<uint8_t> fpc_encode(const uint8_t* src, size_t n);
+std::vector<uint8_t> fpc_decode(const uint8_t* enc, size_t enc_n, size_t expected_size);
+
 // Number of nonzero bytes in [src, src+n) — used for decision diagnostics.
 uint64_t count_nonzero(const uint8_t* src, size_t n);
 
