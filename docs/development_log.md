@@ -96,3 +96,41 @@
 
 **预计耗时**：约 8 小时（累计约 14.5 小时 / 60 小时，其中含权限故障等待时间
 未计入）。
+
+## 2026-11-30 阶段 3：异步写入
+
+**已完成**：
+
+- `async_writer`：生产者-消费者架构。训练线程 → **深拷贝暂存**（memcpy 后
+  立即返回，训练线程可继续修改张量）→ **有界队列**（默认深度 2，即双缓冲：
+  一个任务在写、下一个在暂存；满则阻塞背压，支持超时）→ 后台 Worker 执行
+  完整 save（决策 + 写入 + fsync + 原子 Manifest 提交）→ `await()` 返回即
+  **持久化确认**（manifest rename + 目录 fsync 完成才算 durable）。
+- 语义区分：`stage()` 返回 = 提交暂存完成（训练线程延迟）；
+  `await()` 返回 = 真正持久化完成。持久化延迟不以提交延迟冒充。
+- 错误传播：worker 捕获 save 异常，`await` 抛出给调用方。
+- Engine 加状态锁：save（worker 线程）与 restore/list（训练线程）并发安全。
+- 崩溃恢复测试：fork 子进程 stage 大 checkpoint 后 `kill`（未 await），
+  父进程重开存储，验证 manifest 只含已提交版本且可完整恢复。
+- io_uring：按任务书"先保证 POSIX 可靠"原则，阶段 3 采用 POSIX
+  （open/pwrite/fsync/rename），io_uring 留作后续可选优化（内核 5.15 支持）。
+- 测试：test_async 23 项断言通过（往返、多版本并发、错误传播、崩溃恢复、
+  drain）。全套 9 套 221 项断言。
+- bench_async：sync / async / pipeline 三模式，分别统计训练线程延迟与
+  持久化延迟，每步逐字节验证。
+
+**阶段 3 中发现并修复的问题（并发调试记录）**：
+
+1. **丢失唤醒死锁**：worker 在不持锁状态下写任务状态并 notify，
+   awaiter 在锁内检查谓词 → 通知落在等待队列建立前被吞掉 → pipeline 模式
+   永久阻塞。修复：状态写入与 notify 均置于互斥锁内。
+2. **wait_until(max) 忙等隐患**：`stage()` 无限等待用
+   `wait_until(time_point::max())`，内部超时换算可能溢出退化为主线程
+   100% CPU 空转（压测 ~1/6 频率复现）。修复：无限等待改用带谓词的
+   `wait()`。
+3. **zstd 流式解压无进度防护**：输入耗尽但帧未完整（截断/损坏 payload）
+   时 decompressStream 可无限空转。修复：无进度即报错。
+4. 压测方法：timeout 循环压测 + stderr 进度标记定位卡点（stdout 全缓冲
+   曾掩盖进度）。
+
+**预计耗时**：约 6 小时（累计约 20.5 小时 / 60 小时）。
