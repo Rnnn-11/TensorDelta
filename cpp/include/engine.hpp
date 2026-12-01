@@ -93,6 +93,7 @@ class Engine {
                   const std::vector<TensorData>& tensors);
 
   std::vector<CheckpointEntry> list_checkpoints() const;
+  uint64_t latest_checkpoint_id(const std::string& name) const;
 
   // Restore a checkpoint by id. Every block is verified against its content
   // hash after reconstruction; throws on any mismatch.
@@ -134,8 +135,11 @@ class Engine {
   mutable std::unordered_map<BaseKey, BaseEntry, BaseKeyHash> base_cache_;
   mutable uint64_t base_cache_bytes_ = 0;
 
+  struct StoreLock;
   std::string root_;
   EngineParams params_;
+  std::unique_ptr<StoreLock> store_lock_;  // held until both stores close
+  bool write_requires_reopen_ = false;
   BlockStore store_;        // content segments: <root>/blocks
   BlockStore delta_store_;  // delta payload segments: <root>/deltas
   Manifest manifest_;

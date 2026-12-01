@@ -129,9 +129,11 @@ DeltaDecision encode_delta(const uint8_t* A, const uint8_t* B, size_t n,
                      static_cast<double>(pay.size() + 1.15 * n), ms, std::move(pay)});
   }
   if (try_sparse) {
-    auto [pay, ms] = timed("sparse", [&] {
+    auto sparse = timed("sparse", [&] {
       return sparse_encode(delta_raw.data(), n, {p.sparse_gap});
     });
+    auto& pay = sparse.first;
+    const double ms = sparse.second;
     size_t sparse_size = pay.size();
     std::vector<uint8_t> pay2;
     double ms2 = 0;

@@ -1,5 +1,9 @@
 """tests/test_basic.py — Python SDK smoke + correctness (numpy path)."""
+from concurrent.futures import ThreadPoolExecutor
+import ctypes
 import shutil
+import tempfile
+from threading import Event
 import sys
 from pathlib import Path
 
@@ -7,8 +11,60 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "python"))
 
 import numpy as np
 from tensordelta import Store, TensorDeltaError
+from tensordelta._native import build_meta
 
 ROOT = Path(__file__).resolve().parent.parent / "data" / "td_py_basic"
+
+
+def test_named_restore_during_async_commit():
+    metadata_read = Event()
+    commit_finished = Event()
+
+    class PausingStore(Store):
+        def restore_info(self, checkpoint):
+            metadata = super().restore_info(checkpoint)
+            if not commit_finished.is_set():
+                metadata_read.set()
+                assert commit_finished.wait(10)
+            return metadata
+
+    with tempfile.TemporaryDirectory() as root, PausingStore(root) as store:
+        store.save_tensors({"old": np.array([1.0], dtype=np.float32)}, "latest")
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            pending = executor.submit(store.load_tensors, "latest")
+            try:
+                assert metadata_read.wait(10)
+                seq, _ = store.save_tensors_async(
+                    {"new": np.array([0x40000000], dtype=np.uint32)}, "latest"
+                )
+                store.await_checkpoint(seq)
+            finally:
+                commit_finished.set()
+            result = pending.result(timeout=10)
+        assert set(result) == {"old"}
+        np.testing.assert_array_equal(result["old"], np.array([1.0], dtype=np.float32))
+        assert set(store.load_tensors("latest")) == {"new"}
+
+        # A C ABI caller must not get bytes under stale, same-size metadata.
+        out = ctypes.c_uint32(7)
+        pointers = (ctypes.c_void_p * 1)(ctypes.addressof(out))
+        sizes = (ctypes.c_uint64 * 1)(ctypes.sizeof(out))
+        old_meta = build_meta(store.restore_info(1))
+        assert store.lib.td_restore_by_name(
+            store._handle, b"latest", old_meta, pointers, sizes
+        ) == -1
+        assert b"metadata mismatch" in store.lib.td_last_error()
+        assert out.value == 7
+
+
+def test_numpy_byte_order():
+    with tempfile.TemporaryDirectory() as root, Store(root) as store:
+        original = np.array([1, 256], dtype=np.dtype("i4").newbyteorder("S"))
+        cid = store.save_checkpoint({"array": original}, "other-endian")
+        restored = store.load_tensors(cid)["array"]
+        assert restored.dtype == original.dtype
+        assert restored.tobytes() == original.tobytes()
+        np.testing.assert_array_equal(restored, original)
 
 
 def main():
@@ -82,6 +138,8 @@ def main():
             assert torch.equal(restored, t0), "bfloat16 round-trip mismatch"
         shutil.rmtree(bf_root, ignore_errors=True)
 
+    test_named_restore_during_async_commit()
+    test_numpy_byte_order()
     print("test_basic.py PASS")
     return 0
 

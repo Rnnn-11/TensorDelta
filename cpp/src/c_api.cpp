@@ -301,20 +301,23 @@ int64_t td_save(td_handle h, const char* name, const char* tensors_meta,
   }
 }
 
-static char* restore_info_impl(Engine* e, bool by_name, uint64_t id, const char* name) {
+int64_t td_checkpoint_id_by_name(td_handle h, const char* name) {
+  try {
+    return static_cast<int64_t>(static_cast<Engine*>(h)->latest_checkpoint_id(name ? name : ""));
+  } catch (const std::exception& e) {
+    set_error(e.what());
+    return -1;
+  }
+}
+
+static char* restore_info_impl(Engine* e, uint64_t id) {
   try {
     std::vector<CheckpointEntry> cps = e->list_checkpoints();
     const CheckpointEntry* found = nullptr;
-    if (by_name) {
-      for (const auto& cp : cps)
-        if (cp.name == (name ? name : "")) found = &cp;  // keep last match
-    } else {
-      for (const auto& cp : cps)
-        if (cp.id == id) found = &cp;
-    }
+    for (const auto& cp : cps)
+      if (cp.id == id) found = &cp;
     if (!found) {
-      set_error(by_name ? "checkpoint not found: " + std::string(name ? name : "")
-                        : "checkpoint id " + std::to_string(id) + " not found");
+      set_error("checkpoint id " + std::to_string(id) + " not found");
       return nullptr;
     }
     std::vector<TensorMeta> metas;
@@ -335,15 +338,16 @@ static char* restore_info_impl(Engine* e, bool by_name, uint64_t id, const char*
 }
 
 char* td_restore_info(td_handle h, uint64_t checkpoint_id) {
-  return restore_info_impl(static_cast<Engine*>(h), false, checkpoint_id, nullptr);
+  return restore_info_impl(static_cast<Engine*>(h), checkpoint_id);
 }
 
 char* td_restore_info_by_name(td_handle h, const char* name) {
-  return restore_info_impl(static_cast<Engine*>(h), true, 0, name);
+  const int64_t id = td_checkpoint_id_by_name(h, name);
+  return id < 0 ? nullptr : td_restore_info(h, static_cast<uint64_t>(id));
 }
 
-static int restore_impl(td_handle h, bool by_name, uint64_t id, const char* name,
-                        const char* tensors_meta, void* const* bufs, const uint64_t* nbytes) {
+int td_restore(td_handle h, uint64_t checkpoint_id, const char* tensors_meta,
+               void* const* bufs, const uint64_t* nbytes) {
   try {
     Engine* e = static_cast<Engine*>(h);
     std::vector<WireTensor> wt;
@@ -352,29 +356,22 @@ static int restore_impl(td_handle h, bool by_name, uint64_t id, const char* name
       set_error(err);
       return -1;
     }
-    // Resolve id.
-    uint64_t target = id;
-    if (by_name) {
-      std::string want(name ? name : "");
-      auto cps = e->list_checkpoints();
-      bool hit = false;
-      for (const auto& cp : cps)
-        if (cp.name == want) {
-          target = cp.id;
-          hit = true;
-        }
-      if (!hit) {
-        set_error("checkpoint not found: " + want);
-        return -1;
-      }
-    }
-    auto restored = e->restore(target);
+    auto restored = e->restore(checkpoint_id);
     if (restored.size() != wt.size()) {
       set_error("restore: tensor count mismatch (" + std::to_string(restored.size()) + " vs " +
                 std::to_string(wt.size()) + ")");
       return -1;
     }
+    if (!restored.empty() && (!bufs || !nbytes)) {
+      set_error("restore: missing buffer array");
+      return -1;
+    }
     for (size_t i = 0; i < restored.size(); ++i) {
+      const auto& meta = restored[i].meta;
+      if (wt[i].name != meta.name || wt[i].dtype != meta.dtype || wt[i].shape != meta.shape) {
+        set_error("restore: metadata mismatch for tensor '" + wt[i].name + "'");
+        return -1;
+      }
       if (nbytes[i] != restored[i].bytes.size()) {
         set_error("restore: buffer size mismatch for tensor '" + wt[i].name + "'");
         return -1;
@@ -384,7 +381,10 @@ static int restore_impl(td_handle h, bool by_name, uint64_t id, const char* name
         set_error("restore: null buffer for tensor '" + wt[i].name + "'");
         return -1;
       }
-      std::memcpy(bufs[i], restored[i].bytes.data(), restored[i].bytes.size());
+    }
+    for (size_t i = 0; i < restored.size(); ++i) {
+      if (!restored[i].bytes.empty())
+        std::memcpy(bufs[i], restored[i].bytes.data(), restored[i].bytes.size());
     }
     return 0;
   } catch (const std::exception& e) {
@@ -393,14 +393,10 @@ static int restore_impl(td_handle h, bool by_name, uint64_t id, const char* name
   }
 }
 
-int td_restore(td_handle h, uint64_t checkpoint_id, const char* tensors_meta,
-               void* const* bufs, const uint64_t* nbytes) {
-  return restore_impl(h, false, checkpoint_id, nullptr, tensors_meta, bufs, nbytes);
-}
-
 int td_restore_by_name(td_handle h, const char* name, const char* tensors_meta,
                        void* const* bufs, const uint64_t* nbytes) {
-  return restore_impl(h, true, 0, name, tensors_meta, bufs, nbytes);
+  const int64_t id = td_checkpoint_id_by_name(h, name);
+  return id < 0 ? -1 : td_restore(h, static_cast<uint64_t>(id), tensors_meta, bufs, nbytes);
 }
 
 char* td_list_checkpoints(td_handle h) {

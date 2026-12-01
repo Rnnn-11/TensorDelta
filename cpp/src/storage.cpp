@@ -1,6 +1,8 @@
 // TensorDelta - storage.cpp
 #include "storage.hpp"
 
+#include "file_io.hpp"
+
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -32,9 +34,8 @@ void ensure_dir(const std::string& path) {
   ::mkdir(path.c_str(), 0755);  // EEXIST is fine
 }
 
-void throw_errno(const std::string& what, int err) {
-  throw std::runtime_error(what + ": " + std::strerror(err));
-}
+using file_io::FdGuard;
+using file_io::throw_errno;
 
 // Reads exactly n bytes; returns false on EOF/short read.
 bool read_exact(int fd, void* buf, size_t n, uint64_t& off) {
@@ -54,7 +55,8 @@ void write_exact(int fd, const void* buf, size_t n, uint64_t& off) {
   size_t put = 0;
   while (put < n) {
     ssize_t w = ::pwrite(fd, p + put, n - put, static_cast<off_t>(off));
-    if (w < 0) throw_errno("segment pwrite", errno);
+    if (w < 0 && errno == EINTR) continue;
+    if (w <= 0) throw_errno("segment pwrite", w == 0 ? EIO : errno);
     put += static_cast<size_t>(w);
     off += static_cast<uint64_t>(w);
   }
@@ -62,20 +64,7 @@ void write_exact(int fd, const void* buf, size_t n, uint64_t& off) {
 
 }  // namespace
 
-// RAII fd wrapper used by the constructor's index rebuild.
-namespace {
-struct FdGuard {
-  int fd;
-  explicit FdGuard(int f) : fd(f) {}
-  ~FdGuard() {
-    if (fd >= 0) ::close(fd);
-  }
-  FdGuard(const FdGuard&) = delete;
-  FdGuard& operator=(const FdGuard&) = delete;
-};
-}  // namespace
-
-BlockStore::BlockStore(std::string root, const std::string& subdir)
+BlockStore::BlockStore(std::string root, const std::string& subdir, bool scan_entries)
     : root_(std::move(root)), blocks_dir_(root_ + "/" + subdir) {
   ensure_dir(root_);
   ensure_dir(blocks_dir_);
@@ -93,6 +82,13 @@ BlockStore::BlockStore(std::string root, const std::string& subdir)
     }
   }
   ::closedir(d);
+  if (!scan_entries) {
+    // Engine indexes committed locations from its manifest and starts a fresh
+    // segment. A torn orphan never needs to be opened or interpreted.
+    if (!seg_ids.empty()) next_segment_id_ = *std::max_element(seg_ids.begin(), seg_ids.end()) + 1;
+    cur_segment_ = next_segment_id_++;
+    return;
+  }
   std::sort(seg_ids.begin(), seg_ids.end());
 
   for (uint32_t seg : seg_ids) {
@@ -190,6 +186,22 @@ void BlockStore::seal_segment() {
   cur_segment_ = next_segment_id_++;
 }
 
+void BlockStore::discard_current_segment() {
+  std::lock_guard<std::mutex> lk(mu_);
+  const uint32_t discarded = cur_segment_;
+  cur_segment_ = next_segment_id_++;
+  for (auto it = index_.begin(); it != index_.end();) {
+    if (it->second.segment_id == discarded) it = index_.erase(it);
+    else ++it;
+  }
+  {
+    std::lock_guard<std::mutex> read_lock(rd_mu_);
+    rd_fds_.erase(discarded);
+  }
+  // A failed unlink leaves an unindexed orphan for the next open.
+  ::unlink(segment_path(blocks_dir_, discarded).c_str());
+}
+
 uint32_t BlockStore::segment_count() const {
   std::lock_guard<std::mutex> lk(mu_);
   return next_segment_id_;
@@ -252,16 +264,14 @@ BlockStore::PutStats BlockStore::put_blocks(const std::vector<BlockId>& ids,
   stats.locations.resize(ids.size());
   std::lock_guard<std::mutex> lk(mu_);
 
-  int fd = ::open(segment_path(blocks_dir_, cur_segment_).c_str(), O_WRONLY | O_CREAT, 0644);
+  FdGuard file(::open(segment_path(blocks_dir_, cur_segment_).c_str(),
+                      O_WRONLY | O_CREAT | O_CLOEXEC, 0644));
+  const int fd = file.fd;
   if (fd < 0) throw_errno("open segment for append", errno);
 
   // Track the file's logical end so pwrite offsets stay exact under mu_.
   struct stat st;
-  if (::fstat(fd, &st) != 0) {
-    int e = errno;
-    ::close(fd);
-    throw_errno("fstat segment", e);
-  }
+  if (::fstat(fd, &st) != 0) throw_errno("fstat segment", errno);
   uint64_t off = static_cast<uint64_t>(st.st_size);
   if (off == 0) {
     // Fresh segment: lay down the file header first.
@@ -324,12 +334,10 @@ BlockStore::PutStats BlockStore::put_blocks(const std::vector<BlockId>& ids,
     stats.bytes_written += size + kEntryHeaderSize;
   }
 
-  if (::fdatasync(fd) != 0) {
-    int e = errno;
-    ::close(fd);
-    throw_errno("fdatasync segment", e);
+  while (::fdatasync(fd) != 0) {
+    if (errno != EINTR) throw_errno("fdatasync segment", errno);
   }
-  ::close(fd);
+  file_io::sync_directory(blocks_dir_);
   return stats;
 }
 

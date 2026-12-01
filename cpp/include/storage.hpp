@@ -33,7 +33,8 @@ struct BlockLocation {
 class BlockStore {
  public:
   // Layout: <root>/<subdir>/seg_%08u.tds
-  BlockStore(std::string root, const std::string& subdir = "blocks");
+  BlockStore(std::string root, const std::string& subdir = "blocks",
+             bool scan_entries = true);
   ~BlockStore();
   BlockStore(const BlockStore&) = delete;
   BlockStore& operator=(const BlockStore&) = delete;
@@ -77,6 +78,9 @@ class BlockStore {
   // Roll the current segment so a new save starts a fresh file (called at
   // checkpoint commit time; keeps segments aligned with checkpoints).
   void seal_segment();
+
+  // Drop entries from the current, uncommitted segment and advance to a fresh one.
+  void discard_current_segment();
 
   uint32_t segment_count() const;
 

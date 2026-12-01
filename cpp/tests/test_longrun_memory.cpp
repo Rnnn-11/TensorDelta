@@ -141,37 +141,38 @@ double run_long_run(const std::string& root, int depth, const std::string& csv_p
   EngineParams p = make_params();
   AsyncConfig cfg;
   cfg.queue_depth = static_cast<size_t>(depth);
-  Engine engine(root, p);
-  AsyncWriter aw(engine, cfg);
-
   std::vector<double> xs, rsss;
   std::vector<AsyncWriter::Handle> handles;  // hold all handles: exercised path
   handles.reserve(kSaves);
 
   int hwm_reported = 0;
-  for (int i = 0; i < kSaves; ++i) {
-    if (i > 0) cur[flip_pos(i - 1, kTensorBytes)] ^= 0xFF;  // advance content
-    double stage_ms = 0;
-    auto h = aw.stage("ck_" + std::to_string(i),
-                      {make_tensor("w", cur)}, 0, &stage_ms);
-    handles.push_back(h);
+  {
+    Engine engine(root, p);
+    AsyncWriter aw(engine, cfg);
+    for (int i = 0; i < kSaves; ++i) {
+      if (i > 0) cur[flip_pos(i - 1, kTensorBytes)] ^= 0xFF;  // advance content
+      double stage_ms = 0;
+      auto h = aw.stage("ck_" + std::to_string(i),
+                        {make_tensor("w", cur)}, 0, &stage_ms);
+      handles.push_back(h);
 
-    // No drain/await: lets the pipeline reach steady state. Before staging
-    // the NEXT checkpoint the queue is necessarily at capacity again, so
-    // sampling here sees the bounded steady state.
-    MemStatus m = read_mem_status();
-    hwm_reported = static_cast<int>(m.vm_hwm_kb);
-    csv << i << "," << aw.in_flight() << "," << m.vm_rss_kb << "," << m.vm_hwm_kb << ","
-        << stage_ms << "\n";
-    xs.push_back(static_cast<double>(i));
-    rsss.push_back(static_cast<double>(m.vm_rss_kb));
-    (void)hwm_reported;
+      // No drain/await: lets the pipeline reach steady state. Before staging
+      // the NEXT checkpoint the queue is necessarily at capacity again, so
+      // sampling here sees the bounded steady state.
+      MemStatus m = read_mem_status();
+      hwm_reported = static_cast<int>(m.vm_hwm_kb);
+      csv << i << "," << aw.in_flight() << "," << m.vm_rss_kb << "," << m.vm_hwm_kb << ","
+          << stage_ms << "\n";
+      xs.push_back(static_cast<double>(i));
+      rsss.push_back(static_cast<double>(m.vm_rss_kb));
+      (void)hwm_reported;
+    }
+    csv.close();
+
+    // Durability catch-up.
+    aw.drain();
+    CHECK_EQ(aw.in_flight(), size_t(0));
   }
-  csv.close();
-
-  // Durability catch-up.
-  aw.drain();
-  CHECK_EQ(aw.in_flight(), size_t(0));
 
   // Acceptance 1: outstanding_ never exceeded queue_depth. Sampled per save
   // above; assert the CSV never shows a violation.

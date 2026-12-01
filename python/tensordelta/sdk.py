@@ -51,7 +51,6 @@ class Store:
         self.root = str(Path(root))
         self._async_queue_depth = int(async_queue_depth)
         self._async_handle = None
-        Path(self.root).mkdir(parents=True, exist_ok=True)
         cfg = TdEngineConfig(
             block_size=int(block_size),
             enable_delta=1 if enable_delta else 0,
@@ -217,20 +216,25 @@ class Store:
                         "n_tensors": int(ntensors)})
         return out
 
+    def _resolve_checkpoint_id(self, checkpoint):
+        if isinstance(checkpoint, int):
+            return checkpoint
+        cid = self.lib.td_checkpoint_id_by_name(self._handle, str(checkpoint).encode())
+        check_call(self.lib, cid if cid < 0 else 0, "td_checkpoint_id_by_name")
+        return int(cid)
+
     def restore_info(self, checkpoint):
         """checkpoint: int id or str name. Returns list of tensor metas."""
         lib = self.lib
-        if isinstance(checkpoint, int):
-            s = take_c_str(lib, lib.td_restore_info(self._handle, int(checkpoint)))
-            check_call(lib, -1 if not s else 0, "td_restore_info")
-        else:
-            s = take_c_str(lib, lib.td_restore_info_by_name(self._handle, str(checkpoint).encode()))
-            check_call(lib, -1 if not s else 0, "td_restore_info_by_name")
+        cid = self._resolve_checkpoint_id(checkpoint)
+        s = take_c_str(lib, lib.td_restore_info(self._handle, cid))
+        check_call(lib, -1 if s is None else 0, "td_restore_info")
         return parse_meta(s)
 
     def load_tensors(self, checkpoint):
         """checkpoint: id or name. Returns dict[name, np.ndarray]."""
-        metas = self.restore_info(checkpoint)
+        cid = self._resolve_checkpoint_id(checkpoint)
+        metas = self.restore_info(cid)
         lib = self.lib
         bufs = (ctypes_void_p * len(metas))()
         nbytes = (ctypes_uint64 * len(metas))()
@@ -244,13 +248,8 @@ class Store:
             nbytes[i] = arr.nbytes
             meta_lines.append(m)
         meta_blob = build_meta(meta_lines)
-        if isinstance(checkpoint, int):
-            rc = lib.td_restore(self._handle, int(checkpoint), meta_blob,
-                                bufs if metas else None, nbytes if metas else None)
-        else:
-            rc = lib.td_restore_by_name(self._handle, str(checkpoint).encode(),
-                                        meta_blob, bufs if metas else None,
-                                        nbytes if metas else None)
+        rc = lib.td_restore(self._handle, cid, meta_blob,
+                            bufs if metas else None, nbytes if metas else None)
         check_call(lib, rc, "td_restore")
         return {m["name"]: a for m, a in zip(metas, arrays)}
 
@@ -270,7 +269,10 @@ ctypes_uint64 = ctypes.c_uint64
 
 def _to_tensor_dicts(obj):
     """Normalize module/state_dict/numpy-dict into [{name, dtype, shape, array}]."""
-    import torch
+    try:
+        import torch
+    except ImportError:
+        torch = None
 
     if isinstance(obj, dict):
         state = obj
@@ -279,7 +281,7 @@ def _to_tensor_dicts(obj):
 
     out = []
     for name, tensor in state.items():
-        if not torch.is_tensor(tensor):
+        if torch is None or not torch.is_tensor(tensor):
             # plain python/numpy values: keep as-is
             if isinstance(tensor, np.ndarray):
                 out.append({"name": name, "dtype": dtype_str_from_np(tensor.dtype),

@@ -3,13 +3,16 @@
 
 #include "block.hpp"
 #include "codec.hpp"
+#include "file_io.hpp"
 
+#include <sys/file.h>
 #include <sys/time.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <cstdlib>
 #include <set>
@@ -20,6 +23,19 @@
 namespace td {
 
 namespace {
+
+void ensure_store_directory(const std::filesystem::path& path) {
+  if (std::filesystem::is_directory(path)) return;
+  const auto parent = path.parent_path();
+  ensure_store_directory(parent);
+  const bool created = std::filesystem::create_directory(path);
+  try {
+    file_io::sync_directory(parent.string());
+  } catch (...) {
+    if (created) ::rmdir(path.c_str());
+    throw;
+  }
+}
 
 uint64_t unix_now() {
   struct timeval tv;
@@ -33,42 +49,58 @@ double ms_since(std::chrono::steady_clock::time_point t0) {
 
 }  // namespace
 
+struct Engine::StoreLock {
+  file_io::FdGuard directory;
+  explicit StoreLock(const std::string& root) : directory(-1) {
+    if (root.empty()) throw std::invalid_argument("store directory must not be empty");
+    ensure_store_directory(std::filesystem::absolute(root));
+    directory.fd = ::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (directory.fd < 0) file_io::throw_errno("open store directory " + root, errno);
+    while (::flock(directory.fd, LOCK_EX | LOCK_NB) != 0) {
+      if (errno != EINTR) file_io::throw_errno("acquire exclusive store lock " + root, errno);
+    }
+  }
+};
+
 Engine::Engine(std::string root, const EngineParams& params)
-    : root_(std::move(root)), params_(params), store_(root_, "blocks"), delta_store_(root_, "deltas") {
+    : root_(std::move(root)), params_(params), store_lock_(std::make_unique<StoreLock>(root_)),
+      store_(root_, "blocks", false), delta_store_(root_, "deltas", false) {
   if (params_.block_size == 0) throw std::invalid_argument("Engine: block_size must be > 0");
-  Manifest loaded;
-  if (Manifest::load(manifest_path(root_), loaded)) {
-    if (loaded.block_size != 0 && loaded.block_size != params_.block_size)
+  if (Manifest::load(manifest_path(root_), manifest_)) {
+    if (manifest_.block_size != 0 && manifest_.block_size != params_.block_size)
       throw std::runtime_error(
           "Engine: store '" + root_ + "' was created with block_size=" +
-          std::to_string(loaded.block_size) + ", requested " + std::to_string(params_.block_size));
-    manifest_ = std::move(loaded);
-
-    // ---- orphan GC ----
-    // Collect every location referenced by the committed manifest and let
-    // each store delete files that contain none of them (crash leftovers).
-    // Runs before any writes in this process, so the manifest is exact.
-    std::set<std::pair<uint32_t, uint64_t>> ref_content, ref_delta;
-    for (const auto& cp : manifest_.checkpoints) {
-      for (const auto& t : cp.tensors) {
-        for (const auto& b : t.blocks) {
-          if (b.kind == BlockEntry::kFull)
-            ref_content.insert({b.loc.segment_id, b.loc.offset});
-          else if (b.kind == BlockEntry::kDelta)
-            ref_delta.insert({b.loc.segment_id, b.loc.offset});
-          // kRef resolves through the content index; its referenced content
-          // is the same bytes as some Full entry's location.
-        }
-      }
-    }
-    store_.gc_unreferenced(ref_content);
-    delta_store_.gc_unreferenced(ref_delta);
-    // A crash before manifest rename leaves the temp file behind; it is
-    // never referenced, so remove it at open.
-    ::unlink((manifest_path(root_) + ".tmp").c_str());
+          std::to_string(manifest_.block_size) + ", requested " + std::to_string(params_.block_size));
   } else {
     manifest_.block_size = params_.block_size;
   }
+
+  // An absent manifest means there are no committed payloads.
+  std::set<std::pair<uint32_t, uint64_t>> ref_content, ref_delta;
+  for (const auto& cp : manifest_.checkpoints) {
+    for (const auto& t : cp.tensors) {
+      for (const auto& b : t.blocks) {
+        if (b.kind == BlockEntry::kFull) {
+          ref_content.emplace(b.loc.segment_id, b.loc.offset);
+          store_.register_location(b.content_id, b.loc);
+        } else if (b.kind == BlockEntry::kDelta) {
+          ref_delta.emplace(b.loc.segment_id, b.loc.offset);
+          delta_store_.register_location(b.payload_id, b.loc);
+        }
+      }
+    }
+  }
+  for (const auto& cp : manifest_.checkpoints) {
+    for (const auto& t : cp.tensors) {
+      for (const auto& b : t.blocks) {
+        if (b.kind == BlockEntry::kRef && !store_.find(b.content_id))
+          throw std::runtime_error("manifest: Ref has no committed Full block: " + b.content_id.hex());
+      }
+    }
+  }
+  store_.gc_unreferenced(ref_content);
+  delta_store_.gc_unreferenced(ref_delta);
+  ::unlink((manifest_path(root_) + ".tmp").c_str());
 }
 
 Engine::Engine(std::string root, uint64_t block_size) : Engine(std::move(root), [block_size] {
@@ -82,6 +114,8 @@ Engine::~Engine() = default;
 SaveResult Engine::save(const std::string& checkpoint_name,
                         const std::vector<TensorData>& tensors) {
   std::lock_guard<std::mutex> lk(state_mu_);
+  if (write_requires_reopen_)
+    throw std::runtime_error("previous manifest publication has uncertain durability; reopen the store before saving");
   SaveResult result;
 
   // --- Split and hash all blocks ---
@@ -347,89 +381,117 @@ SaveResult Engine::save(const std::string& checkpoint_name,
     }
   }
 
-  // --- Batch-write Full blocks ---
-  auto t_put = std::chrono::steady_clock::now();
-  if (!pending_full.empty()) {
-    std::vector<BlockId> pids;
-    std::vector<const uint8_t*> ppay;
-    std::vector<uint64_t> psz;
-    pids.reserve(pending_full.size());
-    for (size_t k : pending_full) {
-      pids.push_back(ids[k]);
-      ppay.push_back(payloads[k]);
-      psz.push_back(sizes[k]);
-    }
-    BlockStore::PutStats ps =
-        store_.put_blocks(pids, ppay, psz, !params_.disable_dedup, params_.verify_dedup_bytes);
-    result.blocks_new = ps.blocks_new;
-    result.bytes_written = ps.bytes_written;
-    for (size_t i = 0; i < pending_full.size(); ++i) {
-      const BlockLocation* loc = store_.find(ids[pending_full[i]]);
-      if (!loc && !params_.disable_dedup)
-        throw std::runtime_error("save: missing location for new block");
-      // With dedup disabled the index is bypassed; the written location comes
-      // straight from PutStats.
-      entries[pending_full[i]].loc = params_.disable_dedup ? ps.locations[i] : *loc;
-    }
-  }
-
-  // --- Batch-write Delta payloads (one put + fdatasync per checkpoint) ---
-  if (!pending_delta_ids.empty()) {
-    std::vector<const uint8_t*> dpay;
-    std::vector<uint64_t> dsz;
-    dpay.reserve(pending_delta_payloads.size());
-    for (const auto& pay : pending_delta_payloads) {
-      dpay.push_back(pay.data());
-      dsz.push_back(pay.size());
-    }
-    (void)delta_store_.put_blocks(pending_delta_ids, dpay, dsz, true, params_.verify_dedup_bytes);
-    for (size_t i = 0; i < pending_delta_slots.size(); ++i) {
-      const BlockLocation* dloc = delta_store_.find(pending_delta_ids[i]);
-      if (!dloc) throw std::runtime_error("save: missing delta payload location");
-      entries[pending_delta_slots[i]].loc = *dloc;
-    }
-  }
-  result.delta.batch_put_ms += ms_since(t_put);
-
-  // --- Link entries into the checkpoint ---
-  size_t k = 0;
-  for (size_t ti = 0; ti < tensors.size(); ++ti) {
-    TensorEntry& te = cp.tensors[ti];
-    for (size_t bi = 0; bi < per_tensor_refs[ti].size(); ++bi, ++k)
-      te.blocks[bi] = entries[k];
-  }
-
-  // --- Commit atomically ---
   const uint64_t saved_id = cp.id;
-  auto t_manifest = std::chrono::steady_clock::now();
+  const uint64_t previous_seq = manifest_.seq;
+  const uint32_t previous_next_segment = manifest_.next_segment_id;
+  const uint32_t previous_next_delta_segment = manifest_.next_delta_segment_id;
+  bool checkpoint_added = false;
+  bool published = false;
+  try {
+    // --- Batch-write Full blocks ---
+    auto t_put = std::chrono::steady_clock::now();
+    if (!pending_full.empty()) {
+      std::vector<BlockId> pids;
+      std::vector<const uint8_t*> ppay;
+      std::vector<uint64_t> psz;
+      pids.reserve(pending_full.size());
+      for (size_t k : pending_full) {
+        pids.push_back(ids[k]);
+        ppay.push_back(payloads[k]);
+        psz.push_back(sizes[k]);
+      }
+      BlockStore::PutStats ps =
+          store_.put_blocks(pids, ppay, psz, !params_.disable_dedup, params_.verify_dedup_bytes);
+      result.blocks_new = ps.blocks_new;
+      result.bytes_written = ps.bytes_written;
+      for (size_t i = 0; i < pending_full.size(); ++i) {
+        const BlockLocation* loc = store_.find(ids[pending_full[i]]);
+        if (!loc && !params_.disable_dedup)
+          throw std::runtime_error("save: missing location for new block");
+        // With dedup disabled the index is bypassed; the written location comes
+        // straight from PutStats.
+        entries[pending_full[i]].loc = params_.disable_dedup ? ps.locations[i] : *loc;
+      }
+    }
+
+    // --- Batch-write Delta payloads (one put + fdatasync per checkpoint) ---
+    if (!pending_delta_ids.empty()) {
+      std::vector<const uint8_t*> dpay;
+      std::vector<uint64_t> dsz;
+      dpay.reserve(pending_delta_payloads.size());
+      for (const auto& pay : pending_delta_payloads) {
+        dpay.push_back(pay.data());
+        dsz.push_back(pay.size());
+      }
+      (void)delta_store_.put_blocks(pending_delta_ids, dpay, dsz, true, params_.verify_dedup_bytes);
+      for (size_t i = 0; i < pending_delta_slots.size(); ++i) {
+        const BlockLocation* dloc = delta_store_.find(pending_delta_ids[i]);
+        if (!dloc) throw std::runtime_error("save: missing delta payload location");
+        entries[pending_delta_slots[i]].loc = *dloc;
+      }
+    }
+    result.delta.batch_put_ms += ms_since(t_put);
+
+    // --- Link entries into the checkpoint ---
+    size_t k = 0;
+    for (size_t ti = 0; ti < tensors.size(); ++ti) {
+      TensorEntry& te = cp.tensors[ti];
+      for (size_t bi = 0; bi < per_tensor_refs[ti].size(); ++bi, ++k)
+        te.blocks[bi] = entries[k];
+    }
+
+    // --- Commit atomically ---
+    auto t_manifest = std::chrono::steady_clock::now();
+    manifest_.checkpoints.push_back(std::move(cp));
+    checkpoint_added = true;
+    manifest_.next_segment_id = store_.segment_count();
+    manifest_.next_delta_segment_id = delta_store_.segment_count();
+    manifest_.seq = saved_id;
+    manifest_.commit(manifest_path(root_), &published);
+    result.delta.manifest_ms += ms_since(t_manifest);
+  } catch (...) {
+    if (published) {
+      // Rename succeeded. Keep its payloads until recovery can observe the
+      // manifest that survived, and refuse further writes on this handle.
+      write_requires_reopen_ = true;
+    } else {
+      if (checkpoint_added) manifest_.checkpoints.pop_back();
+      manifest_.seq = previous_seq;
+      manifest_.next_segment_id = previous_next_segment;
+      manifest_.next_delta_segment_id = previous_next_delta_segment;
+      store_.discard_current_segment();
+      delta_store_.discard_current_segment();
+    }
+    throw;
+  }
   store_.seal_segment();
   delta_store_.seal_segment();
-  manifest_.checkpoints.push_back(std::move(cp));
-  manifest_.next_segment_id = store_.segment_count();
-  manifest_.next_delta_segment_id = delta_store_.segment_count();
-  manifest_.seq = saved_id;
-  manifest_.commit(manifest_path(root_));
-  result.delta.manifest_ms += ms_since(t_manifest);
 
   // --- Refresh in-memory base cache with the JUST-COMMITTED checkpoint ---
   // The next save computes deltas against `manifest_.checkpoints.back()`,
   // so caching the current checkpoint's blocks turns consecutive saves from
   // 0% hit rate (repeated disk chain walks) into 100% cache hits within budget.
-  if (params_.enable_delta && !params_.disable_dedup && params_.base_cache_budget > 0) {
-    base_cache_.clear();
-    base_cache_bytes_ = 0;
-    size_t ck = 0;
-    for (size_t ti = 0; ti < tensors.size(); ++ti) {
-      const std::string& tname = tensors[ti].meta.name;
-      for (size_t bi = 0; bi < per_tensor_refs[ti].size(); ++bi, ++ck) {
-        uint64_t sz = sizes[ck];
-        if (sz == 0 || base_cache_bytes_ + sz > params_.base_cache_budget) continue;
-        auto buf = std::make_shared<const std::vector<uint8_t>>(payloads[ck], payloads[ck] + sz);
-        base_cache_[BaseKey{tname, static_cast<uint32_t>(bi)}] =
-            BaseEntry{ids[ck], std::move(buf)};
-        base_cache_bytes_ += sz;
+  try {
+    if (params_.enable_delta && !params_.disable_dedup && params_.base_cache_budget > 0) {
+      base_cache_.clear();
+      base_cache_bytes_ = 0;
+      size_t ck = 0;
+      for (size_t ti = 0; ti < tensors.size(); ++ti) {
+        const std::string& tname = tensors[ti].meta.name;
+        for (size_t bi = 0; bi < per_tensor_refs[ti].size(); ++bi, ++ck) {
+          uint64_t sz = sizes[ck];
+          if (sz == 0 || base_cache_bytes_ + sz > params_.base_cache_budget) continue;
+          auto buf = std::make_shared<const std::vector<uint8_t>>(payloads[ck], payloads[ck] + sz);
+          base_cache_[BaseKey{tname, static_cast<uint32_t>(bi)}] =
+              BaseEntry{ids[ck], std::move(buf)};
+          base_cache_bytes_ += sz;
+        }
       }
     }
+  } catch (const std::bad_alloc&) {
+    // Cache allocation is optional once the checkpoint is durable.
+    base_cache_.clear();
+    base_cache_bytes_ = 0;
   }
 
   result.checkpoint_id = saved_id;
@@ -439,6 +501,15 @@ SaveResult Engine::save(const std::string& checkpoint_name,
 std::vector<CheckpointEntry> Engine::list_checkpoints() const {
   std::lock_guard<std::mutex> lk(state_mu_);
   return manifest_.checkpoints;
+}
+
+uint64_t Engine::latest_checkpoint_id(const std::string& name) const {
+  std::lock_guard<std::mutex> lk(state_mu_);
+  const auto& checkpoints = manifest_.checkpoints;
+  auto it = std::find_if(checkpoints.rbegin(), checkpoints.rend(),
+                         [&](const CheckpointEntry& cp) { return cp.name == name; });
+  if (it == checkpoints.rend()) throw std::runtime_error("checkpoint not found: " + name);
+  return it->id;
 }
 
 const uint8_t* Engine::resolve_block(uint32_t cp_pos, const std::string& tensor_name,

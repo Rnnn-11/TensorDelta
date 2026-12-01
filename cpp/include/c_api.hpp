@@ -60,6 +60,9 @@ int64_t td_async_in_flight(td_async_handle ah);
 int64_t td_save(td_handle h, const char* name, const char* tensors_meta,
                 const void* const* datas, const uint64_t* nbytes);
 
+// Resolve a checkpoint name to its latest committed ID, or -1 if missing.
+int64_t td_checkpoint_id_by_name(td_handle h, const char* name);
+
 // Returns metadata (wire format above, with nbytes filled) for a stored
 // checkpoint. Caller frees with td_free_str.
 char* td_restore_info(td_handle h, uint64_t checkpoint_id);

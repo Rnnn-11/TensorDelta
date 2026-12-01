@@ -121,15 +121,12 @@ static void test_consecutive_saves_random_updates() {
     for (size_t i = 0; i < snaps.size(); ++i)
       CHECK(bytes_equal(e.restore(cps[i].id)[0], snaps[i]));
   }
-  // and after reopen (cold restore with 8 threads vs 1 thread)
-  Engine e_par(root, params_with(8));
-  Engine e_ser(root, params_with(1));
-  auto cps = e_par.list_checkpoints();
-  for (size_t i = 0; i < snaps.size(); ++i) {
-    auto rp = e_par.restore(cps[i].id);
-    auto rs = e_ser.restore(cps[i].id);
-    CHECK(bytes_equal(rp[0], snaps[i]));
-    CHECK(bytes_equal(rs[0], snaps[i]));
+  // Cold restore each version with each thread count, opening one handle at a time.
+  for (int threads : {8, 1}) {
+    Engine engine(root, params_with(threads));
+    auto cps = engine.list_checkpoints();
+    for (size_t i = 0; i < snaps.size(); ++i)
+      CHECK(bytes_equal(engine.restore(cps[i].id)[0], snaps[i]));
   }
 }
 

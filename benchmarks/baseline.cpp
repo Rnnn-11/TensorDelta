@@ -58,8 +58,6 @@ int main(int argc, char** argv) {
                "dedup_pct,verify\n";
 
   try {
-    Engine engine(root, block_size);
-
     std::vector<uint8_t> w = gen(wbytes, 1);
     std::vector<uint8_t> bias = gen(bias_bytes, 2);
     std::mt19937 rng(42);
@@ -69,44 +67,47 @@ int main(int argc, char** argv) {
     std::vector<std::vector<uint8_t>> b_snaps;
 
     uint64_t total_written = 0, total_logical = 0;
-    for (int step = 0; step < versions; ++step) {
-      if (step > 0) {
-        // Localized update: one 2 MiB region rewritten.
-        size_t off = static_cast<size_t>(rng() % (wbytes / (2 << 20))) * (2 << 20);
-        std::vector<uint8_t> region = gen(2 << 20, 1000 + step);
-        std::memcpy(w.data() + off, region.data(), region.size());
-        std::vector<uint8_t> bd = gen(bias_bytes, 2000 + step);
-        std::memcpy(bias.data(), bd.data(), bias.size());
-      }
-      w_snaps.push_back(w);
-      b_snaps.push_back(bias);
+    {
+      Engine engine(root, block_size);
+      for (int step = 0; step < versions; ++step) {
+        if (step > 0) {
+          // Localized update: one 2 MiB region rewritten.
+          size_t off = static_cast<size_t>(rng() % (wbytes / (2 << 20))) * (2 << 20);
+          std::vector<uint8_t> region = gen(2 << 20, 1000 + step);
+          std::memcpy(w.data() + off, region.data(), region.size());
+          std::vector<uint8_t> bd = gen(bias_bytes, 2000 + step);
+          std::memcpy(bias.data(), bd.data(), bias.size());
+        }
+        w_snaps.push_back(w);
+        b_snaps.push_back(bias);
 
-      auto wt = make_tensor("weight", "float32", {static_cast<int64_t>(wbytes / 4)}, w);
-      auto bt = make_tensor("bias", "float32", {static_cast<int64_t>(bias_bytes / 4)}, bias);
+        auto wt = make_tensor("weight", "float32", {static_cast<int64_t>(wbytes / 4)}, w);
+        auto bt = make_tensor("bias", "float32", {static_cast<int64_t>(bias_bytes / 4)}, bias);
 
-      auto t0 = std::chrono::steady_clock::now();
-      SaveResult r = engine.save("step_" + std::to_string(step), {wt, bt});
-      double save_ms = ms_since(t0);
-      total_written += r.bytes_written;
-      total_logical += r.logical_bytes;
+        auto t0 = std::chrono::steady_clock::now();
+        SaveResult r = engine.save("step_" + std::to_string(step), {wt, bt});
+        double save_ms = ms_since(t0);
+        total_written += r.bytes_written;
+        total_logical += r.logical_bytes;
 
-      // Verify immediately: restore must equal the snapshot.
-      auto t1 = std::chrono::steady_clock::now();
-      auto restored = engine.restore(r.checkpoint_id);
-      double restore_ms = ms_since(t1);
-      bool ok = restored.size() == 2 &&
-                restored[0].bytes.size() == w_snaps.back().size() &&
-                std::memcmp(restored[0].bytes.data(), w_snaps.back().data(), wbytes) == 0 &&
-                std::memcmp(restored[1].bytes.data(), bias.data(), bias.size()) == 0;
+        // Verify immediately: restore must equal the snapshot.
+        auto t1 = std::chrono::steady_clock::now();
+        auto restored = engine.restore(r.checkpoint_id);
+        double restore_ms = ms_since(t1);
+        bool ok = restored.size() == 2 &&
+                  restored[0].bytes.size() == w_snaps.back().size() &&
+                  std::memcmp(restored[0].bytes.data(), w_snaps.back().data(), wbytes) == 0 &&
+                  std::memcmp(restored[1].bytes.data(), bias.data(), bias.size()) == 0;
 
-      uint64_t total_blocks = r.blocks_new + r.blocks_dedup;
-      double dedup_pct = total_blocks ? 100.0 * r.blocks_dedup / total_blocks : 0.0;
-      std::cout << step << "," << save_ms << "," << restore_ms << "," << r.logical_bytes << ","
-                << r.bytes_written << "," << r.blocks_new << "," << r.blocks_dedup << ","
-                << dedup_pct << "," << (ok ? "OK" : "FAIL") << "\n";
-      if (!ok) {
-        std::cerr << "bench_baseline: VERIFICATION FAILED at step " << step << "\n";
-        return 1;
+        uint64_t total_blocks = r.blocks_new + r.blocks_dedup;
+        double dedup_pct = total_blocks ? 100.0 * r.blocks_dedup / total_blocks : 0.0;
+        std::cout << step << "," << save_ms << "," << restore_ms << "," << r.logical_bytes << ","
+                  << r.bytes_written << "," << r.blocks_new << "," << r.blocks_dedup << ","
+                  << dedup_pct << "," << (ok ? "OK" : "FAIL") << "\n";
+        if (!ok) {
+          std::cerr << "bench_baseline: VERIFICATION FAILED at step " << step << "\n";
+          return 1;
+        }
       }
     }
 

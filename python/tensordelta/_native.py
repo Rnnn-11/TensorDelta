@@ -89,6 +89,8 @@ def load_library():
         ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_uint64),
     ]
     # Return raw void* so we can explicitly release heap strings with td_free_str.
+    lib.td_checkpoint_id_by_name.restype = ctypes.c_int64
+    lib.td_checkpoint_id_by_name.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
     lib.td_restore_info.restype = ctypes.c_void_p
     lib.td_restore_info.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
     lib.td_restore_info_by_name.restype = ctypes.c_void_p
@@ -172,10 +174,14 @@ def np_dtype_from_str(dtype_str):
         "uint8": np.uint8, "uint16": np.uint16, "uint32": np.uint32,
         "uint64": np.uint64, "bool": np.bool_,
     }
-    if dtype_str not in m:
+    byte_order = dtype_str[:1]
+    name = dtype_str[1:] if byte_order in ("<", ">") else dtype_str
+    if name not in m:
         raise TensorDeltaError(f"unsupported dtype for numpy round-trip: {dtype_str}")
-    return m[dtype_str]
+    dtype = np.dtype(m[name])
+    return dtype.newbyteorder(byte_order) if name != dtype_str else dtype
 
 
 def dtype_str_from_np(np_dtype):
-    return np.dtype(np_dtype).name  # matches the mapping above
+    dtype = np.dtype(np_dtype)
+    return dtype.name if dtype.isnative else dtype.byteorder + dtype.name

@@ -7,14 +7,17 @@ from ._native import TensorDeltaError
 
 
 def _populate_state_dict(store, state_dict, checkpoint):
-    tensors = store.load_tensors(checkpoint)
-    metas = {m["name"]: m for m in store.restore_info(checkpoint)}
+    cid = store._resolve_checkpoint_id(checkpoint)
+    tensors = store.load_tensors(cid)
+    metas = {m["name"]: m for m in store.restore_info(cid)}
 
     import torch
 
     out = {}
     for name, arr in tensors.items():
         meta = metas[name]
+        if not arr.dtype.isnative:
+            arr = arr.astype(arr.dtype.newbyteorder("="))
         t = torch.from_numpy(arr)
         if meta["dtype"] == "bfloat16":
             t = t.view(torch.bfloat16).reshape(meta["shape"])

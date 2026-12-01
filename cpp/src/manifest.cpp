@@ -1,6 +1,8 @@
 // TensorDelta - manifest.cpp
 #include "manifest.hpp"
 
+#include "file_io.hpp"
+
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -9,7 +11,6 @@
 #include "xxhash.h"
 
 #include <cstring>
-#include <fstream>
 #include <stdexcept>
 
 namespace td {
@@ -62,12 +63,21 @@ struct Reader {
 };
 
 std::string read_file(const std::string& path, bool& exists) {
-  std::ifstream f(path, std::ios::binary);
-  exists = static_cast<bool>(f);
-  if (!exists) return {};
-  std::string data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-  if (f.bad()) throw std::runtime_error("manifest: I/O error reading " + path);
-  return data;
+  file_io::FdGuard file(::open(path.c_str(), O_RDONLY | O_CLOEXEC));
+  exists = file.fd >= 0;
+  if (!exists) {
+    if (errno == ENOENT) return {};
+    file_io::throw_errno("open manifest " + path, errno);
+  }
+  std::string data;
+  char buffer[8192];
+  for (;;) {
+    ssize_t n = ::read(file.fd, buffer, sizeof(buffer));
+    if (n == 0) return data;
+    if (n < 0 && errno == EINTR) continue;
+    if (n < 0) file_io::throw_errno("read manifest " + path, errno);
+    data.append(buffer, static_cast<size_t>(n));
+  }
 }
 
 }  // namespace
@@ -189,27 +199,24 @@ bool Manifest::load(const std::string& path, Manifest& out) {
   return true;
 }
 
-void Manifest::commit(const std::string& path) const {
+void Manifest::commit(const std::string& path, bool* published) const {
+  if (published) *published = false;
   const std::string tmp = path + ".tmp";
   std::string bytes = serialize();
-  int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-  if (fd < 0) throw std::runtime_error("manifest: cannot create " + tmp);
-  size_t put = 0;
-  while (put < bytes.size()) {
-    ssize_t w = ::write(fd, bytes.data() + put, bytes.size() - put);
-    if (w < 0) {
-      int e = errno;
-      ::close(fd);
-      throw std::runtime_error(std::string("manifest: write failed: ") + std::strerror(e));
+  {
+    file_io::FdGuard file(::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644));
+    if (file.fd < 0) file_io::throw_errno("manifest: cannot create " + tmp, errno);
+    size_t put = 0;
+    while (put < bytes.size()) {
+      ssize_t w = ::write(file.fd, bytes.data() + put, bytes.size() - put);
+      if (w < 0 && errno == EINTR) continue;
+      if (w <= 0) file_io::throw_errno("manifest write", w == 0 ? EIO : errno);
+      put += static_cast<size_t>(w);
     }
-    put += static_cast<size_t>(w);
+    while (::fsync(file.fd) != 0) {
+      if (errno != EINTR) file_io::throw_errno("manifest fsync", errno);
+    }
   }
-  if (::fsync(fd) != 0) {
-    int e = errno;
-    ::close(fd);
-    throw std::runtime_error(std::string("manifest: fsync failed: ") + std::strerror(e));
-  }
-  ::close(fd);
   // ---- crash-injection points (multi-phase crash tests only) ----
   // These process-exits simulate crashes at precise commit stages. They are
   // active only when the corresponding env var is set (set by tests). They do
@@ -222,18 +229,14 @@ void Manifest::commit(const std::string& path) const {
   if (::rename(tmp.c_str(), path.c_str()) != 0) {
     throw std::runtime_error(std::string("manifest: rename failed: ") + std::strerror(errno));
   }
+  if (published) *published = true;
   if (const char* cp = ::getenv("TD_CRASH_AFTER_RENAME")) {
     (void)cp;
     ::_exit(138);  // renamed but directory not yet fsynced
   }
-  // fsync the directory so the rename itself is durable.
   size_t slash = path.find_last_of('/');
-  std::string dir = slash == std::string::npos ? "." : path.substr(0, slash);
-  int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY);
-  if (dfd >= 0) {
-    ::fsync(dfd);
-    ::close(dfd);
-  }
+  std::string dir = slash == std::string::npos ? "." : path.substr(0, slash == 0 ? 1 : slash);
+  file_io::sync_directory(dir);
 }
 
 std::string manifest_path(const std::string& root) { return root + "/manifest.bin"; }

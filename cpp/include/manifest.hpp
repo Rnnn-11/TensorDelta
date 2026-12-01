@@ -93,7 +93,9 @@ class Manifest {
 
   // Atomic load/commit against a file path.
   static bool load(const std::string& path, Manifest& out);
-  void commit(const std::string& path) const;
+  // If supplied, published is set once rename succeeds, even if the final
+  // directory sync fails and durability is unknown.
+  void commit(const std::string& path, bool* published = nullptr) const;
 };
 
 std::string manifest_path(const std::string& root);  // <root>/manifest.bin
