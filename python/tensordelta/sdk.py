@@ -112,10 +112,12 @@ class Store:
         nbytes_arr = (ctypes_uint64 * len(names))()
         for i, n in enumerate(names):
             src = arrays[n]
-            # Capture the TRUE shape from the ORIGINAL object: np.ascontiguousarray
-            # promotes 0-dim input to ndim >= 1 (documented behavior), and the
-            # old falsy-`or` default silently widened the empty tuple () to (1,).
-            shape = shapes[n] if (shapes and n in shapes) else tuple(getattr(src, "shape", ()))
+            # Capture the TRUE shape via np.asarray FIRST: it accepts anything
+            # array-like (lists, scalars, ndarrays) and reports the real shape,
+            # while np.ascontiguousarray alone would promote 0-dim input to
+            # ndim >= 1 and plain lists have no .shape attribute at all.
+            # Explicit caller-supplied shapes still take precedence.
+            shape = shapes[n] if (shapes and n in shapes) else tuple(np.asarray(src).shape)
             arr = np.ascontiguousarray(src)
             if arr.ndim == 0:
                 arr = arr.reshape(1)

@@ -57,6 +57,23 @@ def test_named_restore_during_async_commit():
         assert out.value == 7
 
 
+def test_array_like_shape_roundtrip():
+    """Regression: plain lists (array-like without .shape) must keep their
+    real shape; np.asarray reports it before the contiguous conversion."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as root:
+        with Store(root, block_size=64 * 1024) as store:
+            cid = store.save_tensors(
+                {"vec": [1, 2, 3], "nested": [[1, 2], [3, 4]], "scalar": np.float32(7.0)},
+                "array_like",
+            )
+            out = store.load_tensors(cid)
+            assert out["vec"].shape == (3,), out["vec"].shape
+            assert out["vec"].tolist() == [1, 2, 3]
+            assert out["nested"].shape == (2, 2)
+            assert out["scalar"].shape == ()
+
+
 def test_numpy_byte_order():
     with tempfile.TemporaryDirectory() as root, Store(root) as store:
         original = np.array([1, 256], dtype=np.dtype("i4").newbyteorder("S"))
@@ -165,6 +182,7 @@ def main():
             assert torch.equal(restored, t0), "bfloat16 round-trip mismatch"
         shutil.rmtree(bf_root, ignore_errors=True)
 
+    test_array_like_shape_roundtrip()
     test_named_restore_during_async_commit()
     test_numpy_byte_order()
     print("test_basic.py PASS")
