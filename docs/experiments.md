@@ -207,6 +207,47 @@ compaction，future work）。
 | 无收益候选跳过 / 预测门控 | encode_delta 微基准 13.7 → 10.9 ms（-21%） |
 | xor+wordvarint 第 5 候选 | 真实 SGD 数据上 zstd 仍占优（诚实记录） |
 
+## 实验 10：真实 LLM 训练 Checkpoint 基准（RTX 4090，110M BF16 Transformer + AdamW）
+
+`benchmarks/bench_llm_4090.py`：GPT-2 Small 规模 Decoder（32K 词表/12 层/768 维，
+BF16），6 个 checkpoint（每 5 步真实训练），7 基线对比，**全部恢复逐字节一致**。
+原始数据 `results/exp_llm_4090.csv`。复现：
+`CUDA_VISIBLE_DEVICES=0 python3 -I benchmarks/bench_llm_4090.py --size small --scenario all`
+
+**场景 A：全参微调**（每 checkpoint ~768 MiB 状态，6 个共 4611.6 MiB 逻辑量）：
+
+| 方式 | 空间 | 均保存 (ms) | 冷恢复 (ms) |
+|---|---|---:|---:|
+| torch.save | 100.0% | 6177 | 912 |
+| safetensors | 100.0% | 7646 | **100** |
+| torch.save + zstd -3 | 67.4% | 7019 | 2290 |
+| 仅去重 | 100.0% | 7100 | 1099 |
+| XOR+Zstd（无洗牌） | 59.0% | 5187 | 1546 |
+| **TensorDelta v2 同步** | **53.9%** | **4489** | 1510 |
+| TensorDelta v2 异步 | 53.9% | 4283（持久化） | 1641 |
+
+**结论 A**：v2 在**空间（53.9% vs 67.4%）、保存（4.5s vs 7.0s）、恢复
+（1.5s vs 2.3s）三维度全面优于 torch.save+zstd**——业界最常见的
+"整包压缩"方案。safetensors 恢复最快（100ms，mmap 零拷贝）但零压缩
+（100%），是空间-速度权衡的另一端。异步模式诚实说明：本场景持久化
+（~4.3s）大于 5 步训练间隔，背压使训练阻塞（5074ms）略高于同步——
+异步收益需要保存间隔 ≥ 持久化时间。
+
+**场景 B：LoRA 微调**（冻结主干 + rank-16 适配器，6 个共 1567.6 MiB）：
+
+| 方式 | 空间 | 均保存 (ms) | 冷恢复 (ms) |
+|---|---|---:|---:|
+| torch.save | 100.0% | 2467 | 254 |
+| safetensors | 100.0% | 2033 | 33 |
+| torch.save + zstd | 76.8% | 2715 | 550 |
+| **仅去重** | 18.2% | 296 | 173 |
+| TensorDelta v2 同步 | 17.7% | 474 | 195 |
+| TensorDelta v2 异步 | 17.7% | 381 | 216 |
+
+**结论 B**：冻结主干工作负载是 TensorDelta 的最佳场景——**17.7% 空间
+（zstd 的 1/4.3）+ 保存 6.1× 于 torch.save（296-474ms vs 2467ms）**。
+去重主导（跨 checkpoint 主干完全相同），差分再压 trainable 部分。
+
 ## 与研究问题的对应（更新）
 
 1. 块大小影响 → 更新模式决定（实验 3 + 7 的 sparse 模式）。
