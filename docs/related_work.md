@@ -27,7 +27,7 @@
   （CNN/Transformer 全参数）收益有限——TensorDelta 的差分路径恰好补足
   稠密更新场景。
 
-### LowDiff（HPDC'25）
+### LowDiff（SC'25，Hu et al., HUST）
 - **做法**：低开销差分的高频 checkpoint，方向与我们最接近（差分 +
   高频保存 + 分布式训练）。
 - **对比**：承认其为更完整的分布式实现；TensorDelta 的差异化在

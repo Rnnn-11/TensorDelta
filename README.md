@@ -29,7 +29,7 @@ Block 切分、以内容哈希精确去重，并对相邻版本的块做 XOR 差
 
 | 场景 | 结果 |
 |---|---|
-| 合成负载 10 版本 × 128 MiB（共 1280.6 MiB 逻辑量） | 真·全量重写 1280.7 MiB（100.0%）→ 仅去重 146.6 MiB（**-88.6%**）→ 加自适应差分 141.4 MiB（**-89.0%**）。空间收益的主要来源是**去重**，差分在此基础上再省 3.6% |
+| 合成负载 10 版本 × 128 MiB（共 1280.6 MiB 逻辑量） | 真·全量重写 1280.7 MiB（100.0%）→ 仅去重 146.6 MiB（**-88.6%**）→ 加自适应差分 139.4 MiB（**-89.1%**）。空间收益的主要来源是**去重**，差分在此基础上再省 4.9% |
 | 真实 PyTorch 训练（17M 参数 × 11 checkpoint，逻辑量 714.2 MiB） | v2 磁盘占用 **65.0%**，保存 0.6–0.8 s/checkpoint，全部逐字节恢复一致 |
 | 异步提交等待（128 MiB，当前数据） | 同步保存平均 **280.9 ms**，异步 `stage()` 平均 **58.1 ms**（提交等待 ~4.8×），`await()` 完成平均 345.6 ms。持续高频下流水线端到端 **-13.5%**，见报告实验 5 |
 | 增量链深 1→10 | 恢复延迟 28.5→42.7 ms（单线程恢复实测；量化了空间/恢复权衡） |
@@ -67,10 +67,11 @@ Python/PyTorch SDK (ctypes)  →  C++ 核心引擎（分块/哈希/去重/自适
 ## 测试 / 演示 / 实验
 
 ```bash
-# C++ 单元测试（11 套，342 项断言）
+# C++ 单元测试（13 套，13,914 项断言）
 for t in td_test_hash td_test_block td_test_manifest td_test_storage \
          td_test_engine td_test_codec td_test_delta td_test_delta_engine \
-         td_test_async td_test_crash_inject td_test_thread_consistency; \
+         td_test_async td_test_crash_inject td_test_thread_consistency \
+         td_test_longrun_memory td_test_eintr; \
 do ./build/$t; done
 
 # 演示

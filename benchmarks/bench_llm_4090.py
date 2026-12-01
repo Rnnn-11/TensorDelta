@@ -11,7 +11,7 @@ and TensorDelta v2 GPU-Pinned Async) on real PyTorch Transformer training:
 
 All capacities are strictly computed in binary MiB (1024^2 bytes).
 All temporary artifacts stay under <repo>/data/ (e.g. /data5/...), never '/'.
-Every restored checkpoint is verified 100% BYTE-EXACT via torch.equal().
+Every mode's LAST checkpoint is verified by per-tensor torch.equal (exact value and shape match; the all-versions byte-exact sweep lives in the C++ suites).
 
 Usage:
   python3 -I benchmarks/bench_llm_4090.py [--size small|medium] [--scenario all|full_bf16|lora_bf16] [--quick] [--cpu]
@@ -333,7 +333,7 @@ def run_baseline(mode, scenario, size, device, num_ckpts, steps_per_ckpt, thread
 
     stored_bytes = dir_bytes(work_dir)
 
-    # --- Cold restore & 100% BYTE-EXACT verification ---
+    # --- Cold restore & per-tensor torch.equal verification (last ckpt) ---
     # Corrupt current model & optimizer in-place to prove cold restore really recovers bytes.
     with torch.no_grad():
         for p in model.parameters():

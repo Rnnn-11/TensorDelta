@@ -363,3 +363,26 @@
    校验，与其他模式不可直接比较，如实标注。
 
 **预计耗时**：约 0.5 小时（累计约 61 小时）。
+
+## 2026-12-01 第七轮：EINTR 数据完整性修复 + 文档统一（响应外部评审）
+
+**P0（存储可靠性）**：
+- `read_exact()` 的 `r <= 0` 把 {EOF, EINTR, 真实 IO 错误} 混为"残尾"，
+  信号中断或磁盘错误都可能触发对有效数据的 ftruncate。修复：EINTR
+  重试；真实 IO 错误 throw（绝不截断）；仅干净 EOF/短读视为残尾。
+  （`write_exact` 队友在 v2 已修过 EINTR，本次补齐读路径。）
+- 新增 td_test_eintr：SIGALRM（无 SA_RESTART）+ 30μs 定时器轰击下
+  60 次 reopen + 双版本恢复，实测 **23,767 次信号中断**全部存活
+  （183 项断言）。测试同时报告中断计数（覆盖透明）。
+
+**文档统一（5 处）**：
+- README 合成负载 141.4→139.4 MiB（-89.1%）；测试口径 13 套/13,914 项
+  （补 longrun_memory、eintr 两个目标）。
+- related_work.md：LowDiff 会议 HPDC'25 → **SC'25**（经 ACM DL/SC25
+  议程/DBLP 查证）。
+- presentation_outline.md：71.1% → 65.0%。
+- bench_llm_4090.py 头注：torch.equal 如实描述为"末次 checkpoint 逐
+  张量值/形状校验"（全版本字节级扫描在 C++ 套件）。
+- parallel_encoding_review.md：共享缓冲"待审查"旧表述更新为已实施。
+
+**预计耗时**：约 1.5 小时（累计约 62.5 小时）。

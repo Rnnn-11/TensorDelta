@@ -85,6 +85,9 @@ target_link_libraries(td_test_thread_consistency PRIVATE tensordelta_core)
 add_executable(td_test_longrun_memory cpp/tests/test_longrun_memory.cpp)
 target_link_libraries(td_test_longrun_memory PRIVATE tensordelta_core)
 
+add_executable(td_test_eintr cpp/tests/test_eintr.cpp)
+target_link_libraries(td_test_eintr PRIVATE tensordelta_core)
+
 # --- Demo ---
 add_executable(demo_mvp cpp/tests/demo_mvp.cpp)
 target_link_libraries(demo_mvp PRIVATE tensordelta_core)

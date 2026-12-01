@@ -49,7 +49,7 @@ TensorDelta —— 面向大模型训练的张量感知无损增量 Checkpoint �
 - 空间对比图（exp12_space.png）
 - 链深-恢复延迟图（exp4_chain.png）
 - 训练线程 vs 持久化延迟图（exp5_async.png）
-- 真实 PyTorch：17M 参数 × 11 checkpoint → 71.1%，全部逐字节一致
+- 真实 PyTorch：17M 参数 × 11 checkpoint → 65.0%（v2），全部逐字节一致
 
 ## P10 相关工作与差异化（docs/related_work.md）
 - CheckFreq (FAST'21)：异步两阶段——我们同一思想的 CPU-only 轻量实现（4.2×）

@@ -38,12 +38,21 @@ using file_io::FdGuard;
 using file_io::throw_errno;
 
 // Reads exactly n bytes; returns false on EOF/short read.
+// Reads exactly n bytes. Returns false ONLY for a clean EOF / short read
+// (an incomplete trailing write - the "torn tail" the scanner may truncate).
+// Signal interruptions (EINTR) are retried; REAL I/O errors THROW so a disk
+// failure can never masquerade as a torn tail and trigger ftruncate of
+// valid committed data.
 bool read_exact(int fd, void* buf, size_t n, uint64_t& off) {
   uint8_t* p = static_cast<uint8_t*>(buf);
   size_t got = 0;
   while (got < n) {
     ssize_t r = ::pread(fd, p + got, n - got, static_cast<off_t>(off));
-    if (r <= 0) return false;
+    if (r == 0) return false;  // clean EOF: short/torn tail
+    if (r < 0) {
+      if (errno == EINTR) continue;  // interrupted by a signal: retry
+      throw_errno("segment pread", errno);
+    }
     got += static_cast<size_t>(r);
     off += static_cast<uint64_t>(r);
   }
