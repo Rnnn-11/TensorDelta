@@ -1,20 +1,20 @@
-model: 17.02M params (68.1 MiB fp32)
+model: 17.02M params (64.95 MiB state_dict, threads=8, shuffle=True)
 
 per-checkpoint:
 name,save_s,loss
-init,0.0000,0.0000
-step_002,1.7537,2.3467
-step_004,1.6053,2.3201
-step_006,1.8628,2.2939
-step_008,1.8812,2.3799
-step_010,1.9942,2.3883
-step_012,2.0867,2.3405
-step_014,2.0463,2.3683
-step_016,2.2517,2.3757
-step_018,2.3314,2.3832
-step_020,2.4968,2.2944
+init,0.8054,0.0000
+step_002,0.6937,2.3467
+step_004,0.6260,2.3201
+step_006,0.6469,2.2939
+step_008,0.8310,2.3799
+step_010,0.7231,2.3883
+step_012,0.6616,2.3405
+step_014,0.6112,2.3683
+step_016,0.6668,2.3757
+step_018,0.6210,2.3832
+step_020,0.7970,2.2944
 
-space: 11 checkpoints x 68.1 MiB = 749 MiB logical; store on disk = 532.9 MiB (71.1% of logical)
+space: 11 checkpoints x 64.95 MiB = 714.4 MiB logical; store on disk = 464.2 MiB (65.0% of logical)
 
 verify:
   init: BYTE-EXACT

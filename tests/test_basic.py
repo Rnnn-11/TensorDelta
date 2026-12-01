@@ -67,7 +67,34 @@ def test_numpy_byte_order():
         np.testing.assert_array_equal(restored, original)
 
 
+def test_zero_dim_shape_roundtrip():
+    """Regression: 0-dim tensors (e.g. AdamW `step`) must restore with shape (),
+    not (1,). The old `dict.get(n) or default` treated the empty-tuple shape as
+    falsy and silently widened it, breaking torch.equal on optimizer state."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as root:
+        scalar = np.float32(3.0)          # 0-dim
+        step_like = np.asarray(5.0, dtype=np.float32)  # 0-dim
+        vec = np.arange(4, dtype=np.float32)
+        with Store(root, block_size=64 * 1024) as store:
+            cid = store.save_tensors(
+                {"scalar": scalar, "step": step_like, "vec": vec}, "s"
+            )
+            out = store.load_tensors(cid)
+            assert out["scalar"].shape == (), out["scalar"].shape
+            assert out["step"].shape == (), out["step"].shape
+            assert float(out["scalar"]) == 3.0
+            assert float(out["step"]) == 5.0
+            assert out["vec"].shape == (4,)
+            assert np.array_equal(out["vec"], vec)
+            # meta records the true () shape
+            meta = {m["name"]: m for m in store.restore_info(cid)}
+            assert meta["scalar"]["shape"] == (), meta["scalar"]["shape"]
+
+
 def main():
+    test_zero_dim_shape_roundtrip()
+
     shutil.rmtree(ROOT, ignore_errors=True)
     np.random.seed(0)
 

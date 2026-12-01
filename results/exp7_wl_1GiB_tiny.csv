@@ -1,4 +1,7 @@
 pattern,size_mib,step,component,save_ms,restore_ms,logical_bytes,content_bytes,delta_bytes,ref,delta,full,verify
-tiny,1024,0,all,29168.1,2239.82,3221225472,3221299200,0,0,0,3072,OK
-tiny,1024,1,all,52896,8083.47,3221225472,0,2536929799,0,3072,0,OK
-tiny,1024,2,all,56266.2,14788.9,3221225472,0,2484860172,0,3072,0,OK
+tiny,1024,0,all,29394.6,2231.3,3221225472,3221299200,0,0,0,3072,OK
+tiny,1024,0,phases,threads=1,save_ms=29394.6,encode_wall_ms=3.1e-05,encode_cum_ms=0,probe_ms=0.150624,base_ms=0,batch_put_ms=26824.1,manifest_ms=101.509,OK
+tiny,1024,1,all,53223.6,5865.18,3221225472,0,2329058344,0,3072,0,OK
+tiny,1024,1,phases,threads=1,save_ms=53223.6,encode_wall_ms=34260.5,encode_cum_ms=34260.3,probe_ms=1.05869,base_ms=1674.5,batch_put_ms=16302.4,manifest_ms=67.1576,OK
+tiny,1024,2,all,54032.8,8764.5,3221225472,0,2328607542,0,3072,0,OK
+tiny,1024,2,phases,threads=1,save_ms=54032.8,encode_wall_ms=33096,encode_cum_ms=33095.8,probe_ms=1.19504,base_ms=3303.73,batch_put_ms=16698.5,manifest_ms=75.5261,OK

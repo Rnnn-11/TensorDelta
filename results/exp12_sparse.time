@@ -1,18 +1,18 @@
 	Command being timed: "build/bench_delta sparse data/td_exp/e12_sparse 128 10 1024 10"
-	User time (seconds): 1.49
-	System time (seconds): 2.10
-	Percent of CPU this job got: 56%
-	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:06.32
+	User time (seconds): 1.44
+	System time (seconds): 2.57
+	Percent of CPU this job got: 54%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:07.37
 	Average shared text size (kbytes): 0
 	Average unshared data size (kbytes): 0
 	Average stack size (kbytes): 0
 	Average total size (kbytes): 0
-	Maximum resident set size (kbytes): 1602928
+	Maximum resident set size (kbytes): 1732772
 	Average resident set size (kbytes): 0
 	Major (requiring I/O) page faults: 0
-	Minor (reclaiming a frame) page faults: 708982
-	Voluntary context switches: 387
-	Involuntary context switches: 388
+	Minor (reclaiming a frame) page faults: 824729
+	Voluntary context switches: 421
+	Involuntary context switches: 412
 	Swaps: 0
 	File system inputs: 16
 	File system outputs: 301600

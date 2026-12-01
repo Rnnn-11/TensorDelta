@@ -1,1 +1,1 @@
-sustained,mode=sustainedsync,iters=100,saves=10,total_ms=8422.19,train_thread_saving_ms=6332.41,verify=OK
+sustained,mode=sustainedsync,iters=100,saves=10,total_ms=7882.11,train_thread_saving_ms=5981.41,verify=OK

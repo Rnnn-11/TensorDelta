@@ -111,12 +111,16 @@ class Store:
         datas = (ctypes_void_p * len(names))()
         nbytes_arr = (ctypes_uint64 * len(names))()
         for i, n in enumerate(names):
-            arr = np.ascontiguousarray(arrays[n])
+            src = arrays[n]
+            # Capture the TRUE shape from the ORIGINAL object: np.ascontiguousarray
+            # promotes 0-dim input to ndim >= 1 (documented behavior), and the
+            # old falsy-`or` default silently widened the empty tuple () to (1,).
+            shape = shapes[n] if (shapes and n in shapes) else tuple(getattr(src, "shape", ()))
+            arr = np.ascontiguousarray(src)
             if arr.ndim == 0:
                 arr = arr.reshape(1)
             keepalive.append(arr)
             dtype = (dtypes or {}).get(n) or dtype_str_from_np(arr.dtype)
-            shape = (shapes or {}).get(n) or tuple(arr.shape)
             metas.append({"name": n, "dtype": dtype, "shape": tuple(shape),
                           "nbytes": arr.nbytes})
             datas[i] = arr.ctypes.data_as(ctypes_void_p)
@@ -242,7 +246,10 @@ class Store:
         meta_lines = []
         for i, m in enumerate(metas):
             dt = np_dtype_from_str(m["dtype"])
-            arr = np.empty(m["shape"], dtype=dt) if m["shape"] else np.empty(1, dtype=dt)
+            # np.empty handles the 0-dim shape () natively (nbytes is set by
+            # dtype); the old `if shape else np.empty(1)` workaround turned
+            # every 0-dim tensor into shape (1,).
+            arr = np.empty(m["shape"], dtype=dt)
             arrays.append(arr)
             bufs[i] = arr.ctypes.data_as(ctypes_void_p)
             nbytes[i] = arr.nbytes
