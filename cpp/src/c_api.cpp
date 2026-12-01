@@ -1,14 +1,17 @@
 // TensorDelta - c_api.cpp
 #include "c_api.hpp"
 
+#include "async_writer.hpp"
 #include "engine.hpp"
 
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 using namespace td;
@@ -87,6 +90,41 @@ std::string emit_meta(const std::vector<TensorMeta>& metas) {
   return ss.str();
 }
 
+struct CAsyncWriter {
+  AsyncWriter writer;
+  std::mutex mu;
+  std::unordered_map<int64_t, AsyncWriter::Handle> handles;
+
+  CAsyncWriter(Engine& e, AsyncConfig cfg) : writer(e, cfg) {}
+};
+
+bool build_tensors(const char* tensors_meta, const void* const* datas, const uint64_t* nbytes,
+                   std::vector<TensorData>& tensors, std::string& err) {
+  std::vector<WireTensor> wt;
+  if (!parse_meta(tensors_meta, wt, err)) return false;
+  tensors.clear();
+  tensors.reserve(wt.size());
+  for (size_t i = 0; i < wt.size(); ++i) {
+    TensorData t;
+    t.meta.name = wt[i].name;
+    t.meta.dtype = wt[i].dtype;
+    t.meta.shape = wt[i].shape;
+    uint64_t expected = 1;
+    for (int64_t d : wt[i].shape) expected *= static_cast<uint64_t>(d);
+    uint64_t n = nbytes ? nbytes[i] : 0;
+    if (n == 0) n = expected * dtype_size(wt[i].dtype);
+    if (n != expected * dtype_size(wt[i].dtype) && expected > 0) {
+      err = "tensor '" + wt[i].name + "': payload " + std::to_string(n) +
+            " bytes != shape/dtype size " + std::to_string(expected * dtype_size(wt[i].dtype));
+      return false;
+    }
+    t.meta.nbytes = n;
+    t.data = static_cast<const uint8_t*>(datas ? datas[i] : nullptr);
+    tensors.push_back(t);
+  }
+  return true;
+}
+
 }  // namespace
 
 extern "C" {
@@ -106,37 +144,154 @@ td_handle td_engine_open(const char* root, uint64_t block_size, int enable_delta
   }
 }
 
+td_handle td_engine_open_ex(const char* root, const td_engine_config* cfg) {
+  try {
+    EngineParams p;
+    if (cfg) {
+      if (cfg->block_size > 0) p.block_size = cfg->block_size;
+      p.enable_delta = cfg->enable_delta != 0;
+      p.disable_dedup = cfg->disable_dedup != 0;
+      p.enable_shuffle = cfg->enable_shuffle != 0;
+      p.predict_mode = cfg->predict_mode != 0;
+      p.verify_dedup_bytes = cfg->verify_dedup_bytes != 0;
+      if (cfg->zstd_level > 0) p.zstd_level = cfg->zstd_level;
+      if (cfg->max_chain_depth > 0) p.max_chain_depth = static_cast<uint32_t>(cfg->max_chain_depth);
+      p.encode_threads = cfg->encode_threads;
+      p.restore_threads = cfg->restore_threads;
+      p.base_cache_budget = cfg->base_cache_bytes;
+    }
+    return static_cast<td_handle>(new Engine(root ? root : "", p));
+  } catch (const std::exception& e) {
+    set_error(e.what());
+    return nullptr;
+  }
+}
+
 void td_engine_close(td_handle h) { delete static_cast<Engine*>(h); }
+
+td_async_handle td_async_open(td_handle engine, uint64_t queue_depth) {
+  try {
+    if (!engine) {
+      set_error("td_async_open: null engine handle");
+      return nullptr;
+    }
+    AsyncConfig cfg;
+    cfg.queue_depth = queue_depth > 0 ? static_cast<size_t>(queue_depth) : 2;
+    return static_cast<td_async_handle>(new CAsyncWriter(*static_cast<Engine*>(engine), cfg));
+  } catch (const std::exception& e) {
+    set_error(e.what());
+    return nullptr;
+  }
+}
+
+void td_async_close(td_async_handle ah) { delete static_cast<CAsyncWriter*>(ah); }
+
+int64_t td_async_stage(td_async_handle ah, const char* name, const char* tensors_meta,
+                       const void* const* datas, const uint64_t* nbytes,
+                       int timeout_ms, double* stage_ms_out) {
+  try {
+    if (!ah) {
+      set_error("td_async_stage: null async handle");
+      return -1;
+    }
+    std::vector<TensorData> tensors;
+    std::string err;
+    if (!build_tensors(tensors_meta, datas, nbytes, tensors, err)) {
+      set_error(err);
+      return -1;
+    }
+    auto* aw = static_cast<CAsyncWriter*>(ah);
+    AsyncWriter::Handle h =
+        aw->writer.stage(name ? name : "", tensors, timeout_ms, stage_ms_out);
+    int64_t seq = static_cast<int64_t>(h.seq());
+    {
+      std::lock_guard<std::mutex> lk(aw->mu);
+      aw->handles.emplace(seq, std::move(h));
+    }
+    return seq;
+  } catch (const std::exception& e) {
+    set_error(e.what());
+    return -1;
+  }
+}
+
+int64_t td_async_await(td_async_handle ah, int64_t job_seq) {
+  try {
+    if (!ah) {
+      set_error("td_async_await: null async handle");
+      return -1;
+    }
+    auto* aw = static_cast<CAsyncWriter*>(ah);
+    std::unique_ptr<AsyncWriter::Handle> hptr;
+    {
+      std::lock_guard<std::mutex> lk(aw->mu);
+      auto it = aw->handles.find(job_seq);
+      if (it == aw->handles.end()) {
+        set_error("td_async_await: unknown job seq " + std::to_string(job_seq));
+        return -1;
+      }
+      hptr = std::make_unique<AsyncWriter::Handle>(it->second);
+      aw->handles.erase(it);
+    }
+    SaveResult r = aw->writer.await(*hptr);
+    return static_cast<int64_t>(r.checkpoint_id);
+  } catch (const std::exception& e) {
+    set_error(e.what());
+    return -1;
+  }
+}
+
+int td_async_durable(td_async_handle ah, int64_t job_seq) {
+  try {
+    if (!ah) {
+      set_error("td_async_durable: null async handle");
+      return -1;
+    }
+    auto* aw = static_cast<CAsyncWriter*>(ah);
+    std::lock_guard<std::mutex> lk(aw->mu);
+    auto it = aw->handles.find(job_seq);
+    if (it == aw->handles.end()) {
+      set_error("td_async_durable: unknown job seq " + std::to_string(job_seq));
+      return -1;
+    }
+    return aw->writer.durable(it->second) ? 1 : 0;
+  } catch (const std::exception& e) {
+    set_error(e.what());
+    return -1;
+  }
+}
+
+int td_async_drain(td_async_handle ah) {
+  try {
+    if (!ah) {
+      set_error("td_async_drain: null async handle");
+      return -1;
+    }
+    auto* aw = static_cast<CAsyncWriter*>(ah);
+    aw->writer.drain();
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e.what());
+    return -1;
+  }
+}
+
+int64_t td_async_in_flight(td_async_handle ah) {
+  if (!ah) {
+    set_error("td_async_in_flight: null async handle");
+    return -1;
+  }
+  return static_cast<int64_t>(static_cast<CAsyncWriter*>(ah)->writer.in_flight());
+}
 
 int64_t td_save(td_handle h, const char* name, const char* tensors_meta,
                 const void* const* datas, const uint64_t* nbytes) {
   try {
-    std::vector<WireTensor> wt;
+    std::vector<TensorData> tensors;
     std::string err;
-    if (!parse_meta(tensors_meta, wt, err)) {
+    if (!build_tensors(tensors_meta, datas, nbytes, tensors, err)) {
       set_error(err);
       return -1;
-    }
-    std::vector<TensorData> tensors;
-    tensors.reserve(wt.size());
-    for (size_t i = 0; i < wt.size(); ++i) {
-      TensorData t;
-      t.meta.name = wt[i].name;
-      t.meta.dtype = wt[i].dtype;
-      t.meta.shape = wt[i].shape;
-      uint64_t expected = 1;
-      for (int64_t d : wt[i].shape) expected *= static_cast<uint64_t>(d);
-      // nbytes may be 0 in the meta line; trust the array and fill back.
-      uint64_t n = nbytes ? nbytes[i] : 0;
-      if (n == 0) n = expected * dtype_size(wt[i].dtype);
-      if (n != expected * dtype_size(wt[i].dtype) && expected > 0) {
-        set_error("tensor '" + wt[i].name + "': payload " + std::to_string(n) +
-                  " bytes != shape/dtype size " + std::to_string(expected * dtype_size(wt[i].dtype)));
-        return -1;
-      }
-      t.meta.nbytes = n;
-      t.data = static_cast<const uint8_t*>(datas ? datas[i] : nullptr);
-      tensors.push_back(t);
     }
     SaveResult r = static_cast<Engine*>(h)->save(name ? name : "", tensors);
     return static_cast<int64_t>(r.checkpoint_id);
@@ -273,6 +428,6 @@ const char* td_last_error() { return g_last_error.c_str(); }
 
 void td_free_str(char* s) { std::free(s); }
 
-const char* td_version() { return "tensordelta 0.3.0 (phase 4)"; }
+const char* td_version() { return "tensordelta 0.5.0"; }
 
 }  // extern "C"

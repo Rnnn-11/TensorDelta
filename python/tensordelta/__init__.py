@@ -10,4 +10,3 @@ Usage:
 from .sdk import Store, TensorDeltaError, __version__
 
 __all__ = ["Store", "TensorDeltaError", "__version__"]
-__version__ = "0.3.0"

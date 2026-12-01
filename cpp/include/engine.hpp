@@ -43,6 +43,10 @@ struct EngineParams {
   bool predict_mode = false;      // sample-based candidate gating before encoding
   int encode_threads = 1;         // threads for parallel candidate encoding of
                                   // independent blocks (1 = serial)
+  bool enable_shuffle = true;     // dtype-aware float byte-plane shuffle candidate
+  bool verify_dedup_bytes = true; // true = read-back byte compare on hash hit;
+                                  // false = trust 128-bit XXH3 hash (zero dedup read I/O)
+  int restore_threads = 0;        // 0 = follow encode_threads; >=1 explicit restore threads
 };
 
 struct DeltaSaveStats {
@@ -51,7 +55,7 @@ struct DeltaSaveStats {
   uint64_t blocks_full_new = 0;     // non-dedup blocks stored as Full
   double encode_ms = 0.0;           // total time in delta decisions
   uint32_t max_chain_depth = 0;
-  uint64_t strategy_counts[5] = {0, 0, 0, 0, 0};  // indexed by DeltaStrategy
+  uint64_t strategy_counts[kNumDeltaStrategies] = {0, 0, 0, 0, 0, 0};  // indexed by DeltaStrategy
   // Phase profiling (save pipeline breakdown, milliseconds):
   double probe_ms = 0.0;            // dedup probes (hash + byte compare)
   double base_ms = 0.0;             // base materialization (cache hit / chain walk)
@@ -61,6 +65,8 @@ struct DeltaSaveStats {
   double encode_wall_ms = 0.0;      // WALL time of the parallel encode phase
                                     // (encode_ms is the cumulative per-task sum,
                                     // which exceeds wall time under parallelism)
+  uint64_t base_cache_hits = 0;     // delta base materialized from in-memory cache
+  uint64_t base_cache_misses = 0;   // delta base materialized from disk chain
 };
 
 struct SaveResult {

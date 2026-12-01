@@ -21,7 +21,10 @@ enum class DeltaStrategy : uint8_t {
   kSparseZstd = 3, // enc = zstd(sparse(delta_raw))
   kWordVarint = 4,  // enc = wordvarint(delta_raw): consecutive-word XOR + varint
                     // (FPC-inspired; NOT the classic FPC algorithm)
+  kShuffleZstd = 5, // enc = zstd(byte_shuffle(delta_raw, elem_size)) for fp32/bf16/fp16/fp64
 };
+
+constexpr size_t kNumDeltaStrategies = 6;
 
 const char* delta_strategy_name(DeltaStrategy s);
 
@@ -42,6 +45,9 @@ struct DeltaParams {
   // that cannot win at that density. Trades a small risk of misprediction
   // for a large encode-time reduction on dense deltas.
   bool predict = false;
+  // Floating-point byte-plane shuffle parameters (appended for aggregate-init back-compat).
+  uint8_t elem_size = 1;     // 2=bf16/fp16, 4=fp32, 8=fp64, 1=disabled
+  bool enable_shuffle = true;
 };
 
 struct DeltaDecision {
@@ -57,8 +63,10 @@ DeltaDecision encode_delta(const uint8_t* A, const uint8_t* B, size_t n,
                            const DeltaParams& p);
 
 // Inverse of encode_delta: produce B's raw bytes from base A and payload.
+// `elem_size` is required for kShuffleZstd (ignored by other strategies).
 // Throws std::runtime_error on any inconsistency.
 std::vector<uint8_t> decode_delta(DeltaStrategy s, const uint8_t* A, size_t n,
-                                  const uint8_t* enc, size_t enc_n);
+                                  const uint8_t* enc, size_t enc_n,
+                                  uint8_t elem_size = 1);
 
 }  // namespace td

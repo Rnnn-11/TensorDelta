@@ -55,17 +55,19 @@ class BlockStore {
   PutStats put_blocks(const std::vector<BlockId>& ids,
                       const std::vector<const uint8_t*>& payloads,
                       const std::vector<uint64_t>& sizes,
-                      bool dedup = true);
+                      bool dedup = true,
+                      bool verify_bytes = true);
 
   // Read a block by location into `out` (resized). Verifies the payload
   // hashes back to `id`; throws std::runtime_error on mismatch or I/O error.
   void get_block(const BlockId& id, const BlockLocation& loc,
                  std::vector<uint8_t>& out) const;
 
-  // Returns true if the block's content is already stored (hash hit
-  // confirmed by full byte comparison). Read-only; never writes.
-  // A hash hit with differing bytes is a hard error (collision guard).
-  bool probe(const BlockId& id, const uint8_t* payload, uint64_t size);
+  // Returns true if the block's content is already stored. When verify_bytes
+  // is true (default), hash hits are confirmed by full byte comparison against
+  // disk; when false, trusts the 128-bit XXH3 content hash to avoid read I/O.
+  bool probe(const BlockId& id, const uint8_t* payload, uint64_t size,
+             bool verify_bytes = true);
 
   // Register a location learned from a manifest (used at recovery).
   void register_location(const BlockId& id, BlockLocation loc);
@@ -88,6 +90,8 @@ class BlockStore {
   void gc_unreferenced(const std::set<std::pair<uint32_t, uint64_t>>& referenced);
 
  private:
+  struct ReadFd;
+  std::shared_ptr<ReadFd> get_read_fd(uint32_t seg) const;
 
   std::string root_;
   std::string blocks_dir_;
@@ -95,8 +99,10 @@ class BlockStore {
   uint32_t next_segment_id_ = 0;
   uint32_t cur_segment_ = 0;
   std::unordered_map<BlockId, BlockLocation, BlockIdHasher> index_;
-  // per-segment append FILE* cache
-  std::unordered_map<uint32_t, void*> append_handles_;
+  // Thread-safe bounded read-only fd cache (pread is offset-atomic).
+  mutable std::mutex rd_mu_;
+  mutable std::unordered_map<uint32_t, std::shared_ptr<ReadFd>> rd_fds_;
+  static constexpr size_t kMaxReadFds = 64;
 };
 
 }  // namespace td

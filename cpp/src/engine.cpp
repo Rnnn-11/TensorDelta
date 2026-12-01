@@ -136,9 +136,6 @@ SaveResult Engine::save(const std::string& checkpoint_name,
   std::vector<std::vector<uint8_t>> pending_delta_payloads;  // batched delta writes
   std::vector<BlockId> pending_delta_ids;
   std::vector<size_t> pending_delta_slots;
-  // Per-task working base for the cache-miss path (published into the cache
-  // as an immutable shared buffer).
-  std::vector<uint8_t> base_bytes;
 
   // Deferred delta decisions (parallel encode phase). decided[k]:
   // 0 = needs finalization, 1 = task created, 2 = finalized.
@@ -147,6 +144,7 @@ SaveResult Engine::save(const std::string& checkpoint_name,
     std::shared_ptr<const std::vector<uint8_t>> base;  // immutable shared base
     uint64_t size = 0;
     uint32_t chain = 0;
+    uint8_t elem_size = 1;
     BlockId base_content_id;
     DeltaParams dp;
     bool has_force = false;
@@ -164,14 +162,15 @@ SaveResult Engine::save(const std::string& checkpoint_name,
       TensorEntry& te = cp.tensors[ti];
       te.meta = tensors[ti].meta;
       te.blocks.resize(per_tensor_refs[ti].size());
+      const uint8_t elem_size = float_elem_size(te.meta.dtype);
       for (size_t bi = 0; bi < per_tensor_refs[ti].size(); ++bi, ++k) {
         BlockEntry& be = entries[k];
         be.content_id = ids[k];
         be.raw_size = sizes[k];
 
         auto t_probe = std::chrono::steady_clock::now();
-        bool dedup_hit =
-            !params_.disable_dedup && store_.probe(ids[k], payloads[k], sizes[k]);
+        bool dedup_hit = !params_.disable_dedup &&
+                         store_.probe(ids[k], payloads[k], sizes[k], params_.verify_dedup_bytes);
         result.delta.probe_ms += ms_since(t_probe);
         if (dedup_hit) {
           be.kind = BlockEntry::kRef;
@@ -191,35 +190,20 @@ SaveResult Engine::save(const std::string& checkpoint_name,
           if (prev_be && prev_be->raw_size == be.raw_size) {
             // Materialize the base: hit the base cache (validated by
             // content_id, so a stale entry can never be used), otherwise
-            // walk the chain and remember the result for the next save.
+            // walk the chain.
             auto t_base = std::chrono::steady_clock::now();
             BaseKey key{te.meta.name, static_cast<uint32_t>(bi)};
             auto cit = base_cache_.find(key);
             if (cit != base_cache_.end() && cit->second.content_id == prev_be->content_id) {
+              ++result.delta.base_cache_hits;
               base_shared = cit->second.bytes;  // zero-copy: immutable shared buffer
             } else {
+              ++result.delta.base_cache_misses;
               uint32_t walk = 0;
               std::vector<uint8_t> resolved;
               resolve_block(static_cast<uint32_t>(prev_pos), te.meta.name,
                             static_cast<uint32_t>(bi), resolved, walk);
-              if (params_.base_cache_budget > 0) {
-                uint64_t sz = resolved.size();
-                if (base_cache_bytes_ + sz > params_.base_cache_budget) {
-                  base_cache_.clear();
-                  base_cache_bytes_ = 0;
-                }
-                // Publish once; the task and future saves share this buffer.
-                auto published = std::make_shared<const std::vector<uint8_t>>(
-                    std::move(resolved));
-                base_cache_[key] = BaseEntry{prev_be->content_id, published};
-                base_cache_bytes_ += sz;
-                base_shared = std::move(published);
-              } else {
-                // Cache disabled: keep the resolved bytes alive via a
-                // task-owned shared buffer (same code path as above).
-                base_shared = std::make_shared<const std::vector<uint8_t>>(
-                    std::move(resolved));
-              }
+              base_shared = std::make_shared<const std::vector<uint8_t>>(std::move(resolved));
             }
             result.delta.base_ms += ms_since(t_base);
 
@@ -228,6 +212,7 @@ SaveResult Engine::save(const std::string& checkpoint_name,
             task.base = base_shared;  // immutable shared buffer, zero-copy
             task.size = be.raw_size;
             task.chain = prev_be->kind == BlockEntry::kDelta ? prev_be->chain_depth + 1 : 1;
+            task.elem_size = elem_size;
             task.base_content_id = prev_be->content_id;
             task.dp.zstd_level = params_.zstd_level;
             task.dp.min_gain = params_.min_gain;
@@ -235,6 +220,8 @@ SaveResult Engine::save(const std::string& checkpoint_name,
             task.dp.restore_weight = params_.restore_weight;
             task.dp.cpu_weight = params_.cpu_weight;
             task.dp.predict = params_.predict_mode;
+            task.dp.elem_size = elem_size;
+            task.dp.enable_shuffle = params_.enable_shuffle;
             task.has_force = params_.force_strategy >= 0;
             task.forced = params_.force_strategy >= 0
                               ? static_cast<DeltaStrategy>(params_.force_strategy)
@@ -277,6 +264,9 @@ SaveResult Engine::save(const std::string& checkpoint_name,
         } else if (t.forced == DeltaStrategy::kSparseZstd) {
           auto sp = sparse_encode(delta_raw.data(), t.size, {t.dp.sparse_gap});
           t.dec.encoded = zstd_compress(sp.data(), sp.size(), t.dp.zstd_level);
+        } else if (t.forced == DeltaStrategy::kShuffleZstd) {
+          auto sh = byte_shuffle(delta_raw.data(), t.size, t.elem_size);
+          t.dec.encoded = zstd_compress(sh.data(), sh.size(), t.dp.zstd_level);
         } else {
           t.dec.encoded.clear();
         }
@@ -369,7 +359,8 @@ SaveResult Engine::save(const std::string& checkpoint_name,
       ppay.push_back(payloads[k]);
       psz.push_back(sizes[k]);
     }
-    BlockStore::PutStats ps = store_.put_blocks(pids, ppay, psz, !params_.disable_dedup);
+    BlockStore::PutStats ps =
+        store_.put_blocks(pids, ppay, psz, !params_.disable_dedup, params_.verify_dedup_bytes);
     result.blocks_new = ps.blocks_new;
     result.bytes_written = ps.bytes_written;
     for (size_t i = 0; i < pending_full.size(); ++i) {
@@ -382,7 +373,7 @@ SaveResult Engine::save(const std::string& checkpoint_name,
     }
   }
 
-  // --- Batch-write Delta payloads (one put + fsync per checkpoint) ---
+  // --- Batch-write Delta payloads (one put + fdatasync per checkpoint) ---
   if (!pending_delta_ids.empty()) {
     std::vector<const uint8_t*> dpay;
     std::vector<uint64_t> dsz;
@@ -391,7 +382,7 @@ SaveResult Engine::save(const std::string& checkpoint_name,
       dpay.push_back(pay.data());
       dsz.push_back(pay.size());
     }
-    (void)delta_store_.put_blocks(pending_delta_ids, dpay, dsz);
+    (void)delta_store_.put_blocks(pending_delta_ids, dpay, dsz, true, params_.verify_dedup_bytes);
     for (size_t i = 0; i < pending_delta_slots.size(); ++i) {
       const BlockLocation* dloc = delta_store_.find(pending_delta_ids[i]);
       if (!dloc) throw std::runtime_error("save: missing delta payload location");
@@ -409,17 +400,39 @@ SaveResult Engine::save(const std::string& checkpoint_name,
   }
 
   // --- Commit atomically ---
+  const uint64_t saved_id = cp.id;
   auto t_manifest = std::chrono::steady_clock::now();
   store_.seal_segment();
   delta_store_.seal_segment();
   manifest_.checkpoints.push_back(std::move(cp));
   manifest_.next_segment_id = store_.segment_count();
   manifest_.next_delta_segment_id = delta_store_.segment_count();
-  manifest_.seq = cp.id;
+  manifest_.seq = saved_id;
   manifest_.commit(manifest_path(root_));
   result.delta.manifest_ms += ms_since(t_manifest);
 
-  result.checkpoint_id = cp.id;
+  // --- Refresh in-memory base cache with the JUST-COMMITTED checkpoint ---
+  // The next save computes deltas against `manifest_.checkpoints.back()`,
+  // so caching the current checkpoint's blocks turns consecutive saves from
+  // 0% hit rate (repeated disk chain walks) into 100% cache hits within budget.
+  if (params_.enable_delta && !params_.disable_dedup && params_.base_cache_budget > 0) {
+    base_cache_.clear();
+    base_cache_bytes_ = 0;
+    size_t ck = 0;
+    for (size_t ti = 0; ti < tensors.size(); ++ti) {
+      const std::string& tname = tensors[ti].meta.name;
+      for (size_t bi = 0; bi < per_tensor_refs[ti].size(); ++bi, ++ck) {
+        uint64_t sz = sizes[ck];
+        if (sz == 0 || base_cache_bytes_ + sz > params_.base_cache_budget) continue;
+        auto buf = std::make_shared<const std::vector<uint8_t>>(payloads[ck], payloads[ck] + sz);
+        base_cache_[BaseKey{tname, static_cast<uint32_t>(bi)}] =
+            BaseEntry{ids[ck], std::move(buf)};
+        base_cache_bytes_ += sz;
+      }
+    }
+  }
+
+  result.checkpoint_id = saved_id;
   return result;
 }
 
@@ -467,7 +480,7 @@ const uint8_t* Engine::resolve_block(uint32_t cp_pos, const std::string& tensor_
     std::vector<uint8_t> enc;
     delta_store_.get_block(be.payload_id, be.loc, enc);
     out = decode_delta(static_cast<DeltaStrategy>(be.strategy), base.data(), base.size(),
-                       enc.data(), enc.size());
+                       enc.data(), enc.size(), float_elem_size(te->meta.dtype));
     if (out.size() != be.raw_size)
       throw std::runtime_error("resolve_block: decoded size mismatch");
   }
@@ -488,25 +501,74 @@ std::vector<TensorBuffer> Engine::restore(uint64_t checkpoint_id) const {
                              " not found");
   uint32_t cp_pos = static_cast<uint32_t>(it - manifest_.checkpoints.begin());
 
+  struct RestoreTask {
+    size_t ti = 0;
+    uint32_t bi = 0;
+    uint64_t offset = 0;
+    uint64_t expected_size = 0;
+  };
   std::vector<TensorBuffer> out;
-  out.reserve(it->tensors.size());
-  std::vector<uint8_t> blk;
-  for (const auto& t : it->tensors) {
-    TensorBuffer buf;
-    buf.meta = t.meta;
-    buf.bytes.resize(static_cast<size_t>(t.meta.nbytes));
+  out.resize(it->tensors.size());
+  std::vector<RestoreTask> tasks;
+  for (size_t ti = 0; ti < it->tensors.size(); ++ti) {
+    const auto& t = it->tensors[ti];
+    out[ti].meta = t.meta;
+    out[ti].bytes.resize(static_cast<size_t>(t.meta.nbytes));
     uint64_t pos = 0;
     for (uint32_t bi = 0; bi < t.blocks.size(); ++bi) {
-      uint32_t walk = 0;
-      resolve_block(cp_pos, t.meta.name, bi, blk, walk);
-      if (pos + blk.size() > buf.bytes.size())
+      uint64_t sz = t.blocks[bi].raw_size;
+      if (pos + sz > out[ti].bytes.size())
         throw std::runtime_error("restore: blocks overflow tensor '" + t.meta.name + "'");
-      std::memcpy(buf.bytes.data() + pos, blk.data(), blk.size());
-      pos += blk.size();
+      tasks.push_back({ti, bi, pos, sz});
+      pos += sz;
     }
-    if (pos != buf.bytes.size())
+    if (pos != out[ti].bytes.size())
       throw std::runtime_error("restore: blocks underfill tensor '" + t.meta.name + "'");
-    out.push_back(std::move(buf));
+  }
+
+  auto restore_one = [&](const RestoreTask& task, std::vector<uint8_t>& blk) {
+    const auto& t = it->tensors[task.ti];
+    uint32_t walk = 0;
+    resolve_block(cp_pos, t.meta.name, task.bi, blk, walk);
+    if (blk.size() != task.expected_size)
+      throw std::runtime_error("restore: block size mismatch for tensor '" + t.meta.name + "'");
+    if (!blk.empty())
+      std::memcpy(out[task.ti].bytes.data() + task.offset, blk.data(), blk.size());
+  };
+
+  int nt = params_.restore_threads > 0 ? params_.restore_threads : params_.encode_threads;
+  if (nt <= 0) nt = static_cast<int>(std::thread::hardware_concurrency());
+  nt = std::max(1, std::min<int>(nt, static_cast<int>(tasks.size())));
+
+  if (nt <= 1 || tasks.empty()) {
+    std::vector<uint8_t> blk;
+    for (const auto& task : tasks) restore_one(task, blk);
+  } else {
+    std::vector<std::thread> pool;
+    std::exception_ptr eptr;
+    std::mutex err_mu;
+    for (int tid = 1; tid < nt; ++tid) {
+      pool.emplace_back([&, tid] {
+        try {
+          std::vector<uint8_t> blk;
+          for (size_t i = static_cast<size_t>(tid); i < tasks.size(); i += static_cast<size_t>(nt))
+            restore_one(tasks[i], blk);
+        } catch (...) {
+          std::lock_guard<std::mutex> el(err_mu);
+          if (!eptr) eptr = std::current_exception();
+        }
+      });
+    }
+    try {
+      std::vector<uint8_t> blk;
+      for (size_t i = 0; i < tasks.size(); i += static_cast<size_t>(nt))
+        restore_one(tasks[i], blk);
+    } catch (...) {
+      std::lock_guard<std::mutex> el(err_mu);
+      if (!eptr) eptr = std::current_exception();
+    }
+    for (auto& th : pool) th.join();
+    if (eptr) std::rethrow_exception(eptr);
   }
   return out;
 }

@@ -49,4 +49,13 @@ inline uint64_t dtype_size(const std::string& dtype) {
   return 1;  // unknown: treat payload as opaque bytes
 }
 
+// Element width in bytes for floating-point byte-plane shuffling.
+// Non-floating dtypes return 1 (no byte-plane transpose).
+inline uint8_t float_elem_size(const std::string& dtype) {
+  if (dtype == "float32") return 4;
+  if (dtype == "bfloat16" || dtype == "float16") return 2;
+  if (dtype == "float64") return 8;
+  return 1;
+}
+
 }  // namespace td
