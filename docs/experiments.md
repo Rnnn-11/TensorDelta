@@ -272,6 +272,53 @@ checkpoint 均通过逐张量 `torch.equal` 校验**（全版本逐字节校验�
 模式最快（296 ms，8.3×，空间 18.2%）。异步训练阻塞 800 ms，比同步
 高 68.6%（背压；同上注，非持久化时延）。
 
+## 实验 11：GPT-2 Small 8 卡 DDP 真实训练 Checkpoint 实验（RTX 4090 ×8）
+
+`benchmarks/bench_gpt2_small_ddp.py`：固定 revision 的 GPT-2（124M，FP32
+参数+AdamW 状态、BF16 autocast）、wikitext-2-raw-v1（256-token 无重叠块）、
+8 rank NCCL DDP（microbatch 1 × 累积 2 = 全局 16 序列/update）、种子 17、
+12 个 update、第 4/8/12 步保存、从第 8 步真实重启。产物：
+`data/gpt2_ddp/`（runs.csv、replay_*.csv、trajectory_rank*.jsonl、
+restart_checks_rank*.jsonl、checkpoint_events.jsonl）。
+
+**主表**（回放 = 同一份参考状态写两后端后逐版重开 + 逐字节校验，全过）：
+
+| 模式 | 后端 | 三版总占用 | 占逻辑 | 首版保存 | 后续版保存 | 重开恢复 |
+|---|---|---:|---:|---:|---:|---:|
+| 全参（3×1571 MiB） | torch.save | 4716 MiB | 100.0% | 16.8 s | 15.5 s | 5.0 s |
+| 全参 | **TensorDelta** | **3526 MiB** | **74.8%** | 18.1 s | 15.3 s | 7.1 s |
+| LoRA（3×629 MiB） | torch.save | 1887 MiB | 100.0% | 4.8 s | 5.0 s | 2.3 s |
+| LoRA | **TensorDelta** | **493 MiB** | **26.2%** | 5.0 s | **0.75 s（6.6×）** | 2.3 s |
+
+- LoRA 底座一次性占用 ≈ 474 MiB（冻结底座经去重只存一份），后续每版
+  增量 ≈ 10 MiB（adapter + 优化器状态 + 8 rank RNG/sampler 状态）。
+- 全参节省 25.2%（相邻版本模型差分的 XOR 可压缩性）。
+
+**真实 8 卡重启**（torchrun 新进程，从 TensorDelta step08 加载）：
+
+| 模式 | TD 读取 | 分发 8 卡 | 首个 update | 恢复点校验 | 续训 |
+|---|---:|---:|---:|---|---|
+| 全参 | 1.75 s | 107.6 s* | 2.55 s | **逐字节精确**（模型/优化器/RNG/sampler/next_seqs） | 序列/LR 精确一致；**loss 漂移 max Δ=0.273** |
+| LoRA | 0.59 s | 2.1 s | 1.42 s | **逐字节精确** | 序列/LR 精确一致；loss 漂移 max Δ=0.334 |
+
+\* 分发为 gloo 逐张量同步广播的脚手架开销（可改 NCCL GPU 广播优化），
+非 TensorDelta 耗时。
+
+**续训等价的诚实结论**：恢复点全部逐字节精确（digest 校验 + next_seqs
+匹配 + 断言通过），序列与 LR 逐步精确一致；但 9–12 步 loss 存在
+0.27–0.33 的漂移。参考轨迹跨进程确定性已验证（两轮独立运行 loss 逐位
+一致），故漂移由重启路径引入——权重/批次/LR 已排除，指向 dropout-RNG
+流在跨进程恢复中的捕获不充分（torch 的 CUDA RNG 状态虽已保存恢复，
+但重启路径中存在未定位的额外消耗点）。**严格续训等价未成立**，如实
+报告实测误差，不宣称 bitwise 续训。
+
+**故障注入**（同挂载）：TD_CRASH_BEFORE_RENAME 子进程 137 退出，重开后
+已提交版本完好、可继续保存恢复（fixture PASS）。挂载为本地 ext4（非
+NFS，rename/fsync 语义可靠；锁竞争与重开预检通过）。
+
+未做（方案可选项）：3 次重复回放（做了 1 轮）、TensorDelta 在线异步
+运行（无停顿声明需求时不做——回放表只报告存储性能）。
+
 ## 与研究问题的对应（更新）
 
 1. 块大小影响 → 更新模式决定（实验 3 + 7 的 sparse 模式）。

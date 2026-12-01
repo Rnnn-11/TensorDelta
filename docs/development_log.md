@@ -385,3 +385,29 @@
 - parallel_encoding_review.md：共享缓冲"待审查"旧表述更新为已实施。
 
 **预计耗时**：约 1.5 小时（累计约 62.5 小时）。
+
+## 2026-12-01 GPT-2 Small 8 卡 DDP 实验（外部实验方案）
+
+按固定配置方案实施：新增 benchmarks/bench_gpt2_small_ddp.py（prepare/
+train/replay/resume/compare/fixture 六入口），GPT-2@607a30d + wikitext-2
+@b08601e 固定 revision，8 rank NCCL DDP、BF16 autocast、种子 17、
+12 update、4/8/12 步存、第 8 步真实重启。
+
+**结果**（详见实验 11）：
+- 双模式参考轨迹完成（全参 NLL 3.7285→3.5018；LoRA→3.7084；LoRA 装配
+  校验 0.59M/24 层精确命中）。
+- 双后端回放：全参 TD 74.8%、LoRA **26.2%**（后续版保存 6.6×），
+  逐字节校验全过。
+- 两次真实 8 卡重启：恢复点逐字节精确（digest+next_seqs 断言），
+  序列/LR 逐步一致；loss 漂移 0.27–0.33——**严格续训等价未成立**，
+  归因 dropout-RNG 跨进程捕获不充分（参考轨迹跨进程确定性已验证，
+  权重/批次/LR 已排除），按方案要求如实报告。
+- 故障注入：crash 前 rename 子进程 137 退出，重开完好（ext4 挂载）。
+
+**开发中排障记录**：旧 py3.8 torchrun 混用（换 python3 -m
+torch.distributed.run）、TCPStore 集合点不可回连（127.0.0.1 静态）、
+标签 int32（.long()）、保存双重包装与 rank 竞写（rank0 单写者）、
+NCCL 无 CPU 后端（gloo 组）、对象广播就地语义（列表读回）。
+
+**预计耗时**：约 4 小时（累计约 66.5 小时 / 60 小时，超支来自六轮评审
+响应与本实验）。
