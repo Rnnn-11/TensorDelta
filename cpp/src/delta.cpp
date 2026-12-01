@@ -22,6 +22,7 @@ const char* delta_strategy_name(DeltaStrategy s) {
     case DeltaStrategy::kSparse: return "xor+sparse";
     case DeltaStrategy::kSparseZstd: return "xor+sparse+zstd";
     case DeltaStrategy::kWordVarint: return "xor+wordvarint";
+    case DeltaStrategy::kShuffleZstd: return "xor+shuffle+zstd";
   }
   return "?";
 }
@@ -39,15 +40,11 @@ DeltaDecision encode_delta(const uint8_t* A, const uint8_t* B, size_t n,
   DeltaDecision dec;
 
   if (std::memcmp(A, B, n) == 0) {
-    // A == B: zero XOR. Valid and useful — the previous version's content may
-    // only exist as a delta payload (not Ref-able), so represent the new
-    // block as a delta against it. Sparse encoding of an all-zero vector is
-    // a handful of bytes.
-    SparseParams sp{p.sparse_gap};
-    std::vector<uint8_t> zeros(n, 0);
+    // A == B: zero XOR. Sparse encoding of an all-zero block is a 4-byte
+    // zero run-count header (no temporary zero buffer needed).
     dec.strategy = DeltaStrategy::kSparse;
-    dec.encoded = sparse_encode(zeros.data(), n, sp);
-    dec.encoded_size = dec.encoded.size();
+    dec.encoded = {0, 0, 0, 0};
+    dec.encoded_size = 4;
     dec.nonzero_bytes = 0;
     dec.encode_ms = ms_since(t0);
     return dec;
@@ -95,6 +92,8 @@ DeltaDecision encode_delta(const uint8_t* A, const uint8_t* B, size_t n,
   }
   bool try_sparse = !p.predict || est_nz_ratio < 0.30;
   bool try_fpc = (n % 4 == 0) && (!p.predict || est_low_magnitude >= 0.60);
+  bool try_shuffle = p.enable_shuffle && p.elem_size >= 2 && n >= p.elem_size;
+  bool try_plain_zstd = !(p.predict && try_shuffle && est_nz_ratio >= 0.30);
 
   // Build candidates, timing each individually so cpu_weight can compare
   // strategies by their own encode cost.
@@ -114,12 +113,20 @@ DeltaDecision encode_delta(const uint8_t* A, const uint8_t* B, size_t n,
     return std::make_pair(std::move(payload), ms);
   };
 
-  {
+  if (try_plain_zstd) {
     auto [pay, ms] = timed("zstd", [&] {
       return zstd_compress(delta_raw.data(), n, p.zstd_level);
     });
     cands.push_back({DeltaStrategy::kZstd, pay.size(),
                      static_cast<double>(pay.size() + n), ms, std::move(pay)});
+  }
+  if (try_shuffle) {
+    auto [pay, ms] = timed("shufflezstd", [&] {
+      auto shuf = byte_shuffle(delta_raw.data(), n, p.elem_size);
+      return zstd_compress(shuf.data(), shuf.size(), p.zstd_level);
+    });
+    cands.push_back({DeltaStrategy::kShuffleZstd, pay.size(),
+                     static_cast<double>(pay.size() + 1.15 * n), ms, std::move(pay)});
   }
   if (try_sparse) {
     auto [pay, ms] = timed("sparse", [&] {
@@ -179,7 +186,8 @@ DeltaDecision encode_delta(const uint8_t* A, const uint8_t* B, size_t n,
 }
 
 std::vector<uint8_t> decode_delta(DeltaStrategy s, const uint8_t* A, size_t n,
-                                  const uint8_t* enc, size_t enc_n) {
+                                  const uint8_t* enc, size_t enc_n,
+                                  uint8_t elem_size) {
   std::vector<uint8_t> d;
   switch (s) {
     case DeltaStrategy::kZstd:
@@ -196,12 +204,25 @@ std::vector<uint8_t> decode_delta(DeltaStrategy s, const uint8_t* A, size_t n,
     case DeltaStrategy::kWordVarint:
       d = wordvarint_decode(enc, enc_n, n);
       break;
+    case DeltaStrategy::kShuffleZstd: {
+      auto shuf = zstd_decompress(enc, enc_n, n);
+      d = byte_unshuffle(shuf.data(), shuf.size(), elem_size);
+      break;
+    }
     case DeltaStrategy::kFull:
     default:
       throw std::logic_error("decode_delta: invalid strategy");
   }
   if (d.size() != n) throw std::runtime_error("decode_delta: size mismatch");
-  for (size_t i = 0; i < n; ++i) d[i] ^= A[i];
+  size_t i = 0;
+  for (; i + 8 <= n; i += 8) {
+    uint64_t x, y;
+    std::memcpy(&x, d.data() + i, 8);
+    std::memcpy(&y, A + i, 8);
+    x ^= y;
+    std::memcpy(d.data() + i, &x, 8);
+  }
+  for (; i < n; ++i) d[i] ^= A[i];
   return d;
 }
 

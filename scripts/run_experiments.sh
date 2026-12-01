@@ -45,7 +45,7 @@ echo "== Experiment 1+2: storage strategies (layered baselines + delta encoding)
 # dedup    = block dedup only
 # zstd/sparse/sparsezstd/adaptive = dedup + delta encodings
 # adaptivep = adaptive with sample-based candidate gating (predict mode)
-for m in fullcopy dedup zstd sparse sparsezstd adaptive adaptivep; do
+for m in fullcopy dedup zstd sparse sparsezstd shufflezstd adaptive adaptivep; do
   rm -rf $DATA/e12_$m
   run_bench "exp12_$m" bench_delta $m $DATA/e12_$m $MIB $STEPS $BLOCK 10
   rm -rf $DATA/e12_$m

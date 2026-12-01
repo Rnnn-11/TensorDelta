@@ -76,6 +76,9 @@ int main(int argc, char** argv) {
   } else if (mode == "sparsezstd") {
     p.enable_delta = true;
     p.force_strategy = int(DeltaStrategy::kSparseZstd);
+  } else if (mode == "shufflezstd") {
+    p.enable_delta = true;
+    p.force_strategy = int(DeltaStrategy::kShuffleZstd);
   } else if (mode == "adaptive") {
     p.enable_delta = true;
   } else if (mode == "adaptivep") {

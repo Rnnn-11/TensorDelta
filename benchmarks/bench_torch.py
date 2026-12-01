@@ -56,6 +56,8 @@ def store_bytes(path: Path) -> int:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--quick", action="store_true")
+    ap.add_argument("--threads", type=int, default=8)
+    ap.add_argument("--no-shuffle", action="store_true")
     args = ap.parse_args()
 
     steps = 8 if args.quick else 20
@@ -68,18 +70,30 @@ def main():
 
     model = ConvNet()
     n_params = sum(p.numel() for p in model.parameters())
-    logical_mb = n_params * 4 / 1e6
-    print(f"model: {n_params/1e6:.2f}M params ({logical_mb:.1f} MiB fp32)")
+    per_ckpt_bytes = sum(
+        v.numel() * v.element_size()
+        for v in model.state_dict().values()
+        if torch.is_tensor(v)
+    )
+    logical_mib = per_ckpt_bytes / (1024 * 1024)
+    print(f"model: {n_params/1e6:.2f}M params ({logical_mib:.2f} MiB state_dict, threads={args.threads}, shuffle={not args.no_shuffle})")
     opt = torch.optim.SGD(model.parameters(), lr=1e-3, momentum=0.9)
     loss_fn = nn.CrossEntropyLoss()
 
     snapshots = {}
     rows = []
-    with Store(str(STORE), block_size=1 << 20) as store:
-        cid = store.save_checkpoint(model, "init")
-        snapshots[cid] = {k: v.clone() for k, v in model.state_dict().items()}
+    with Store(
+        str(STORE),
+        block_size=1 << 20,
+        enable_shuffle=(not args.no_shuffle),
+        encode_threads=args.threads,
+        restore_threads=args.threads,
+    ) as store:
         t0 = time.perf_counter()
-        rows.append(("init", cid, time.perf_counter() - t0, 0))
+        cid = store.save_checkpoint(model, "init")
+        dt_init = time.perf_counter() - t0
+        snapshots[cid] = {k: v.clone() for k, v in model.state_dict().items()}
+        rows.append(("init", cid, dt_init, 0))
 
         for step in range(1, steps + 1):
             x = torch.randn(batch, 3, 64, 64)
@@ -101,10 +115,11 @@ def main():
         for name, cid, dt, loss in rows:
             print(f"{name},{dt:.4f},{loss:.4f}")
 
-        logical_total = logical_mb * len(rows)
-        print(f"\nspace: {len(rows)} checkpoints x {logical_mb:.1f} MiB = "
-              f"{logical_total:.0f} MiB logical; store on disk = {stored/2**20:.1f} MiB "
-              f"({100*stored/(logical_total*2**20):.1f}% of logical)")
+        logical_total_bytes = per_ckpt_bytes * len(rows)
+        logical_total_mib = logical_total_bytes / (1024 * 1024)
+        print(f"\nspace: {len(rows)} checkpoints x {logical_mib:.2f} MiB = "
+              f"{logical_total_mib:.1f} MiB logical; store on disk = {stored/2**20:.1f} MiB "
+              f"({100.0*stored/logical_total_bytes:.1f}% of logical)")
 
         # verify every version byte-exact
         print("\nverify:")

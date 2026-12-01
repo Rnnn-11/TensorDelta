@@ -76,7 +76,15 @@ int main(int argc, char** argv) {
     Engine engine(root, ep);
     std::mt19937 rng(7);
 
-    std::vector<uint8_t> w = gen(wbytes, 1);
+    std::vector<uint8_t> w(wbytes);
+    {
+      // Realistic initial weights: uniform floats in [-1, 1] (never raw random
+      // bytes, which would encode NaN/Inf/1e38 floats under tiny-drift updates).
+      std::mt19937 wg(1);
+      std::uniform_real_distribution<float> wd(-1.0f, 1.0f);
+      float* wf = reinterpret_cast<float*>(w.data());
+      for (size_t i = 0; i < wbytes / 4; ++i) wf[i] = wd(wg);
+    }
     // Adam state: m ~ correlated with grad noise (small values), v ~ moments.
     std::vector<uint8_t> s(sbytes);
     {
@@ -90,21 +98,27 @@ int main(int argc, char** argv) {
         // update weights per pattern
         if (pattern == "local") {
           size_t off = static_cast<size_t>(rng() % (wbytes / region)) * region;
-          auto r = gen(region, 100 + step);
-          std::memcpy(w.data() + off, r.data(), r.size());
+          std::mt19937 lg(100 + step);
+          std::uniform_real_distribution<float> ld(-1.0f, 1.0f);
+          float* lf = reinterpret_cast<float*>(w.data() + off);
+          for (size_t i = 0; i < region / 4; ++i) lf[i] = ld(lg);
         } else if (pattern == "sparse") {
           // update 5% of rows (row = 4 floats)
           size_t nrows = wbytes / 16;
+          std::uniform_real_distribution<float> sd(-0.01f, 0.01f);
+          float* wf = reinterpret_cast<float*>(w.data());
           for (size_t r = 0; r < nrows / 20; ++r) {
             size_t row = rng() % nrows;
-            for (size_t j = 0; j < 4; ++j) w[row * 16 + j * 4] = static_cast<uint8_t>(rng());
+            for (size_t j = 0; j < 4; ++j) wf[row * 4 + j] += sd(rng);
           }
         } else if (pattern == "big") {
           // rewrite 25% of the tensor, starting at an offset that leaves room
           size_t qw = wbytes / 4;
           size_t off = static_cast<size_t>(rng() % ((wbytes - qw) / region)) * region;
-          auto r = gen(qw, 200 + step);
-          std::memcpy(w.data() + off, r.data(), qw);
+          std::mt19937 bg(200 + step);
+          std::uniform_real_distribution<float> bd(-1.0f, 1.0f);
+          float* bf = reinterpret_cast<float*>(w.data() + off);
+          for (size_t i = 0; i < qw / 4; ++i) bf[i] = bd(bg);
         } else {  // tiny (default)
           std::uniform_real_distribution<float> nz(-0.002f, 0.002f);
           float* f = reinterpret_cast<float*>(w.data());

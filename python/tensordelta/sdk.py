@@ -12,6 +12,7 @@ from pathlib import Path
 import numpy as np
 
 from ._native import (
+    TdEngineConfig,
     TensorDeltaError,
     build_meta,
     check_call,
@@ -19,24 +20,52 @@ from ._native import (
     load_library,
     np_dtype_from_str,
     parse_meta,
+    take_c_str,
 )
 
 _open_engines = []
 
-__version__ = "0.3.0"
+__version__ = "0.5.0"
 
 
 class Store:
-    def __init__(self, root, block_size=1 << 20, enable_delta=True,
-                 zstd_level=3, max_chain_depth=10):
+    def __init__(
+        self,
+        root,
+        block_size=1 << 20,
+        enable_delta=True,
+        zstd_level=3,
+        max_chain_depth=10,
+        *,
+        disable_dedup=False,
+        enable_shuffle=True,
+        predict_mode=False,
+        verify_dedup_bytes=True,
+        encode_threads=1,
+        restore_threads=0,
+        base_cache_bytes=1 << 30,
+        async_queue_depth=2,
+    ):
         lib = load_library()
         self.lib = lib
         self.root = str(Path(root))
+        self._async_queue_depth = int(async_queue_depth)
+        self._async_handle = None
         Path(self.root).mkdir(parents=True, exist_ok=True)
-        self._handle = lib.td_engine_open(
-            self.root.encode(), int(block_size), 1 if enable_delta else 0,
-            int(zstd_level), int(max_chain_depth),
+        cfg = TdEngineConfig(
+            block_size=int(block_size),
+            enable_delta=1 if enable_delta else 0,
+            disable_dedup=1 if disable_dedup else 0,
+            enable_shuffle=1 if enable_shuffle else 0,
+            predict_mode=1 if predict_mode else 0,
+            verify_dedup_bytes=1 if verify_dedup_bytes else 0,
+            zstd_level=int(zstd_level),
+            max_chain_depth=int(max_chain_depth),
+            encode_threads=int(encode_threads),
+            restore_threads=int(restore_threads),
+            base_cache_bytes=int(base_cache_bytes),
         )
+        self._handle = lib.td_engine_open_ex(self.root.encode(), ctypes.byref(cfg))
         if not self._handle:
             msg = lib.td_last_error()
             raise TensorDeltaError(
@@ -47,9 +76,24 @@ class Store:
         atexit.register(self._cleanup)
 
     def _cleanup(self):
+        # Always close AsyncWriter (joining background worker) BEFORE Engine.
+        if self._async_handle:
+            self.lib.td_async_close(self._async_handle)
+            self._async_handle = None
         if self._handle:
             self.lib.td_engine_close(self._handle)
             self._handle = None
+
+    def _ensure_async(self):
+        if self._async_handle is None:
+            ah = self.lib.td_async_open(self._handle, int(self._async_queue_depth))
+            if not ah:
+                msg = self.lib.td_last_error()
+                raise TensorDeltaError(
+                    f"td_async_open failed: {msg.decode() if msg else 'unknown'}"
+                )
+            self._async_handle = ah
+        return self._async_handle
 
     def close(self):
         self._cleanup()
@@ -61,6 +105,25 @@ class Store:
         self.close()
 
     # ---------- save ----------
+    def _pack_arrays(self, arrays, dtypes=None, shapes=None):
+        names = list(arrays.keys())
+        metas = []
+        keepalive = []
+        datas = (ctypes_void_p * len(names))()
+        nbytes_arr = (ctypes_uint64 * len(names))()
+        for i, n in enumerate(names):
+            arr = np.ascontiguousarray(arrays[n])
+            if arr.ndim == 0:
+                arr = arr.reshape(1)
+            keepalive.append(arr)
+            dtype = (dtypes or {}).get(n) or dtype_str_from_np(arr.dtype)
+            shape = (shapes or {}).get(n) or tuple(arr.shape)
+            metas.append({"name": n, "dtype": dtype, "shape": tuple(shape),
+                          "nbytes": arr.nbytes})
+            datas[i] = arr.ctypes.data_as(ctypes_void_p)
+            nbytes_arr[i] = arr.nbytes
+        return names, metas, datas, nbytes_arr, keepalive
+
     def save_checkpoint(self, obj, name):
         """obj: nn.Module | dict[str, torch.Tensor] | dict[str, np.ndarray]."""
         tensors = _to_tensor_dicts(obj)
@@ -77,21 +140,9 @@ class Store:
         engine, so callers may reuse/modify them immediately after return.
         """
         lib = self.lib
-        names = list(arrays.keys())
-        metas = []
-        datas = (ctypes_void_p * len(names))()
-        nbytes_arr = (ctypes_uint64 * len(names))()
-        for i, n in enumerate(names):
-            arr = np.ascontiguousarray(arrays[n])
-            if arr.ndim == 0:
-                arr = arr.reshape(1)
-            dtype = (dtypes or {}).get(n) or dtype_str_from_np(arr.dtype)
-            shape = (shapes or {}).get(n) or tuple(arr.shape)
-            metas.append({"name": n, "dtype": dtype, "shape": tuple(shape),
-                          "nbytes": arr.nbytes})
-            ptr = arr.ctypes.data_as(ctypes_void_p)
-            datas[i] = ptr
-            nbytes_arr[i] = arr.nbytes
+        names, metas, datas, nbytes_arr, _keepalive = self._pack_arrays(
+            arrays, dtypes=dtypes, shapes=shapes
+        )
         rc = lib.td_save(
             self._handle, name.encode(),
             build_meta(metas),
@@ -101,11 +152,64 @@ class Store:
         check_call(lib, rc if rc < 0 else 0, "td_save")
         return int(rc)
 
+    # ---------- async save ----------
+    def save_tensors_async(self, arrays, name, dtypes=None, shapes=None, timeout_ms=0):
+        """Stage tensors into the C++ AsyncWriter. Returns (job_seq, stage_ms)."""
+        lib = self.lib
+        ah = self._ensure_async()
+        names, metas, datas, nbytes_arr, _keepalive = self._pack_arrays(
+            arrays, dtypes=dtypes, shapes=shapes
+        )
+        stage_ms = ctypes.c_double(0.0)
+        seq = lib.td_async_stage(
+            ah, name.encode(), build_meta(metas),
+            datas if names else None,
+            nbytes_arr if names else None,
+            int(timeout_ms), ctypes.byref(stage_ms),
+        )
+        check_call(lib, seq if seq < 0 else 0, "td_async_stage")
+        return int(seq), float(stage_ms.value)
+
+    def save_checkpoint_async(self, obj, name, timeout_ms=0):
+        """Stage a torch Module/state_dict/numpy dict asynchronously."""
+        tensors = _to_tensor_dicts(obj)
+        return self.save_tensors_async(
+            {t["name"]: t["array"] for t in tensors}, name,
+            dtypes={t["name"]: t["dtype"] for t in tensors},
+            shapes={t["name"]: t["shape"] for t in tensors},
+            timeout_ms=timeout_ms,
+        )
+
+    def await_checkpoint(self, job_seq):
+        """Block until staged job `job_seq` is durable; returns checkpoint_id."""
+        ah = self._ensure_async()
+        cid = self.lib.td_async_await(ah, int(job_seq))
+        check_call(self.lib, cid if cid < 0 else 0, "td_async_await")
+        return int(cid)
+
+    def is_durable(self, job_seq):
+        ah = self._ensure_async()
+        rc = self.lib.td_async_durable(ah, int(job_seq))
+        check_call(self.lib, rc if rc < 0 else 0, "td_async_durable")
+        return rc == 1
+
+    def drain(self):
+        if self._async_handle is not None:
+            rc = self.lib.td_async_drain(self._async_handle)
+            check_call(self.lib, rc, "td_async_drain")
+
+    def in_flight(self):
+        if self._async_handle is None:
+            return 0
+        rc = self.lib.td_async_in_flight(self._async_handle)
+        check_call(self.lib, rc if rc < 0 else 0, "td_async_in_flight")
+        return int(rc)
+
     # ---------- restore ----------
     def list_checkpoints(self):
-        s = self.lib.td_list_checkpoints(self._handle)
+        raw = take_c_str(self.lib, self.lib.td_list_checkpoints(self._handle))
         out = []
-        for line in (s or b"").decode().split("\n"):
+        for line in (raw or b"").decode().split("\n"):
             if not line:
                 continue
             cid, name, created, ntensors = line.split("\t")
@@ -117,10 +221,10 @@ class Store:
         """checkpoint: int id or str name. Returns list of tensor metas."""
         lib = self.lib
         if isinstance(checkpoint, int):
-            s = lib.td_restore_info(self._handle, int(checkpoint))
+            s = take_c_str(lib, lib.td_restore_info(self._handle, int(checkpoint)))
             check_call(lib, -1 if not s else 0, "td_restore_info")
         else:
-            s = lib.td_restore_info_by_name(self._handle, str(checkpoint).encode())
+            s = take_c_str(lib, lib.td_restore_info_by_name(self._handle, str(checkpoint).encode()))
             check_call(lib, -1 if not s else 0, "td_restore_info_by_name")
         return parse_meta(s)
 
@@ -186,7 +290,7 @@ def _to_tensor_dicts(obj):
             t = t.cpu()  # engine consumes host memory
         if t.dtype == torch.bfloat16:
             # numpy has no bfloat16: persist as raw uint16 with dtype hint
-            arr = t.view(torch.uint16).numpy()
+            arr = t.contiguous().view(torch.uint16).numpy()
             out.append({"name": name, "dtype": "bfloat16",
                         "shape": tuple(t.shape), "array": arr})
             continue

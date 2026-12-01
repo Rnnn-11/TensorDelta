@@ -72,13 +72,47 @@ size_t first_zero(const uint8_t* p, size_t n) {
   return n;
 }
 
+struct ThreadZstdCCtx {
+  ZSTD_CCtx* ctx = nullptr;
+  ZSTD_CCtx* get() {
+    if (!ctx) ctx = ZSTD_createCCtx();
+    return ctx;
+  }
+  ~ThreadZstdCCtx() {
+    if (ctx) ZSTD_freeCCtx(ctx);
+  }
+};
+
+struct ThreadZstdDCtx {
+  ZSTD_DCtx* ctx = nullptr;
+  ZSTD_DCtx* get() {
+    if (!ctx) ctx = ZSTD_createDCtx();
+    return ctx;
+  }
+  ~ThreadZstdDCtx() {
+    if (ctx) ZSTD_freeDCtx(ctx);
+  }
+};
+
+ZSTD_CCtx* tls_cctx() {
+  thread_local ThreadZstdCCtx holder;
+  return holder.get();
+}
+
+ZSTD_DCtx* tls_dctx() {
+  thread_local ThreadZstdDCtx holder;
+  return holder.get();
+}
+
 }  // namespace
 
 std::vector<uint8_t> zstd_compress(const uint8_t* src, size_t n, int level) {
   size_t bound = ZSTD_compressBound(n);
   std::vector<uint8_t> out(bound);
-  size_t r = ZSTD_compress(out.data(), out.size(), src, n,
-                           level > 0 ? level : ZSTD_CLEVEL_DEFAULT);
+  int lvl = level > 0 ? level : ZSTD_CLEVEL_DEFAULT;
+  ZSTD_CCtx* cctx = tls_cctx();
+  size_t r = cctx ? ZSTD_compressCCtx(cctx, out.data(), out.size(), src, n, lvl)
+                  : ZSTD_compress(out.data(), out.size(), src, n, lvl);
   if (ZSTD_isError(r)) throw std::runtime_error(std::string("zstd_compress: ") + ZSTD_getErrorName(r));
   out.resize(r);
   return out;
@@ -86,7 +120,9 @@ std::vector<uint8_t> zstd_compress(const uint8_t* src, size_t n, int level) {
 
 std::vector<uint8_t> zstd_decompress(const uint8_t* src, size_t n, size_t expected_size) {
   std::vector<uint8_t> out(expected_size);
-  size_t r = ZSTD_decompress(out.data(), out.size(), src, n);
+  ZSTD_DCtx* dctx = tls_dctx();
+  size_t r = dctx ? ZSTD_decompressDCtx(dctx, out.data(), out.size(), src, n)
+                  : ZSTD_decompress(out.data(), out.size(), src, n);
   if (ZSTD_isError(r)) throw std::runtime_error(std::string("zstd_decompress: ") + ZSTD_getErrorName(r));
   if (r != expected_size)
     throw std::runtime_error("zstd_decompress: size mismatch (" + std::to_string(r) + " != " +
@@ -191,6 +227,125 @@ std::vector<uint8_t> wordvarint_decode(const uint8_t* enc, size_t enc_n, size_t 
   std::memcpy(out.data() + nwords * 4, enc + ip, tail);
   ip += tail;
   if (ip != enc_n) throw std::runtime_error("fpc: trailing bytes");
+  return out;
+}
+
+// --- Floating-point byte-plane shuffle ---
+std::vector<uint8_t> byte_shuffle(const uint8_t* src, size_t n, uint8_t elem_size) {
+  std::vector<uint8_t> out(n);
+  if (n == 0) return out;
+  if (elem_size <= 1 || n < elem_size) {
+    std::memcpy(out.data(), src, n);
+    return out;
+  }
+  const size_t count = n / elem_size;
+  const size_t body = count * elem_size;
+  uint8_t* dst = out.data();
+  if (elem_size == 2) {
+    uint8_t* p0 = dst;
+    uint8_t* p1 = dst + count;
+    const uint8_t* s = src;
+    for (size_t i = 0; i < count; ++i, s += 2) {
+      p0[i] = s[0];
+      p1[i] = s[1];
+    }
+  } else if (elem_size == 4) {
+    uint8_t* p0 = dst;
+    uint8_t* p1 = dst + count;
+    uint8_t* p2 = dst + count * 2;
+    uint8_t* p3 = dst + count * 3;
+    const uint8_t* s = src;
+    for (size_t i = 0; i < count; ++i, s += 4) {
+      p0[i] = s[0];
+      p1[i] = s[1];
+      p2[i] = s[2];
+      p3[i] = s[3];
+    }
+  } else if (elem_size == 8) {
+    uint8_t* p0 = dst;
+    uint8_t* p1 = dst + count;
+    uint8_t* p2 = dst + count * 2;
+    uint8_t* p3 = dst + count * 3;
+    uint8_t* p4 = dst + count * 4;
+    uint8_t* p5 = dst + count * 5;
+    uint8_t* p6 = dst + count * 6;
+    uint8_t* p7 = dst + count * 7;
+    const uint8_t* s = src;
+    for (size_t i = 0; i < count; ++i, s += 8) {
+      p0[i] = s[0];
+      p1[i] = s[1];
+      p2[i] = s[2];
+      p3[i] = s[3];
+      p4[i] = s[4];
+      p5[i] = s[5];
+      p6[i] = s[6];
+      p7[i] = s[7];
+    }
+  } else {
+    for (size_t i = 0; i < count; ++i) {
+      for (size_t p = 0; p < elem_size; ++p) dst[p * count + i] = src[i * elem_size + p];
+    }
+  }
+  if (body < n) std::memcpy(dst + body, src + body, n - body);
+  return out;
+}
+
+std::vector<uint8_t> byte_unshuffle(const uint8_t* src, size_t n, uint8_t elem_size) {
+  std::vector<uint8_t> out(n);
+  if (n == 0) return out;
+  if (elem_size <= 1 || n < elem_size) {
+    std::memcpy(out.data(), src, n);
+    return out;
+  }
+  const size_t count = n / elem_size;
+  const size_t body = count * elem_size;
+  uint8_t* dst = out.data();
+  if (elem_size == 2) {
+    const uint8_t* p0 = src;
+    const uint8_t* p1 = src + count;
+    uint8_t* d = dst;
+    for (size_t i = 0; i < count; ++i, d += 2) {
+      d[0] = p0[i];
+      d[1] = p1[i];
+    }
+  } else if (elem_size == 4) {
+    const uint8_t* p0 = src;
+    const uint8_t* p1 = src + count;
+    const uint8_t* p2 = src + count * 2;
+    const uint8_t* p3 = src + count * 3;
+    uint8_t* d = dst;
+    for (size_t i = 0; i < count; ++i, d += 4) {
+      d[0] = p0[i];
+      d[1] = p1[i];
+      d[2] = p2[i];
+      d[3] = p3[i];
+    }
+  } else if (elem_size == 8) {
+    const uint8_t* p0 = src;
+    const uint8_t* p1 = src + count;
+    const uint8_t* p2 = src + count * 2;
+    const uint8_t* p3 = src + count * 3;
+    const uint8_t* p4 = src + count * 4;
+    const uint8_t* p5 = src + count * 5;
+    const uint8_t* p6 = src + count * 6;
+    const uint8_t* p7 = src + count * 7;
+    uint8_t* d = dst;
+    for (size_t i = 0; i < count; ++i, d += 8) {
+      d[0] = p0[i];
+      d[1] = p1[i];
+      d[2] = p2[i];
+      d[3] = p3[i];
+      d[4] = p4[i];
+      d[5] = p5[i];
+      d[6] = p6[i];
+      d[7] = p7[i];
+    }
+  } else {
+    for (size_t i = 0; i < count; ++i) {
+      for (size_t p = 0; p < elem_size; ++p) dst[i * elem_size + p] = src[p * count + i];
+    }
+  }
+  if (body < n) std::memcpy(dst + body, src + body, n - body);
   return out;
 }
 

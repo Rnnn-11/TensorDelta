@@ -153,6 +153,36 @@ BlockStore::BlockStore(std::string root, const std::string& subdir)
   }
 }
 
+struct BlockStore::ReadFd {
+  int fd = -1;
+  explicit ReadFd(int f) : fd(f) {}
+  ~ReadFd() {
+    if (fd >= 0) ::close(fd);
+  }
+  ReadFd(const ReadFd&) = delete;
+  ReadFd& operator=(const ReadFd&) = delete;
+};
+
+std::shared_ptr<BlockStore::ReadFd> BlockStore::get_read_fd(uint32_t seg) const {
+  {
+    std::lock_guard<std::mutex> lk(rd_mu_);
+    auto it = rd_fds_.find(seg);
+    if (it != rd_fds_.end()) return it->second;
+  }
+  std::string path = segment_path(blocks_dir_, seg);
+  int fd = ::open(path.c_str(), O_RDONLY);
+  if (fd < 0) throw_errno("open segment " + path, errno);
+  auto holder = std::make_shared<ReadFd>(fd);
+  {
+    std::lock_guard<std::mutex> lk(rd_mu_);
+    auto it = rd_fds_.find(seg);
+    if (it != rd_fds_.end()) return it->second;
+    if (rd_fds_.size() >= kMaxReadFds) rd_fds_.erase(rd_fds_.begin());
+    rd_fds_.emplace(seg, holder);
+  }
+  return holder;
+}
+
 BlockStore::~BlockStore() = default;
 
 void BlockStore::seal_segment() {
@@ -198,6 +228,11 @@ void BlockStore::gc_unreferenced(const std::set<std::pair<uint32_t, uint64_t>>& 
     ::closedir(d);
   }
   for (const auto& n : doomed) {
+    uint32_t seg = static_cast<uint32_t>(std::strtoul(n.c_str() + 4, nullptr, 10));
+    {
+      std::lock_guard<std::mutex> rlk(rd_mu_);
+      rd_fds_.erase(seg);
+    }
     if (::unlink((blocks_dir_ + "/" + n).c_str()) == 0) {
       // index entries for that file were already purged above
     }
@@ -207,7 +242,8 @@ void BlockStore::gc_unreferenced(const std::set<std::pair<uint32_t, uint64_t>>& 
 BlockStore::PutStats BlockStore::put_blocks(const std::vector<BlockId>& ids,
                                             const std::vector<const uint8_t*>& payloads,
                                             const std::vector<uint64_t>& sizes,
-                                            bool dedup) {
+                                            bool dedup,
+                                            bool verify_bytes) {
   if (ids.size() != payloads.size() || ids.size() != sizes.size())
     throw std::invalid_argument("put_blocks: array length mismatch");
 
@@ -216,11 +252,10 @@ BlockStore::PutStats BlockStore::put_blocks(const std::vector<BlockId>& ids,
   stats.locations.resize(ids.size());
   std::lock_guard<std::mutex> lk(mu_);
 
-  int fd = ::open(segment_path(blocks_dir_, cur_segment_).c_str(), O_WRONLY | O_CREAT | O_APPEND,
-                  0644);
+  int fd = ::open(segment_path(blocks_dir_, cur_segment_).c_str(), O_WRONLY | O_CREAT, 0644);
   if (fd < 0) throw_errno("open segment for append", errno);
 
-  // Track the file's logical end so offsets are correct under O_APPEND.
+  // Track the file's logical end so pwrite offsets stay exact under mu_.
   struct stat st;
   if (::fstat(fd, &st) != 0) {
     int e = errno;
@@ -243,13 +278,17 @@ BlockStore::PutStats BlockStore::put_blocks(const std::vector<BlockId>& ids,
 
     auto it = dedup ? index_.find(id) : index_.end();
     if (it != index_.end()) {
+      if (!verify_bytes) {
+        ++stats.blocks_dedup;
+        stats.status[i] = 1;
+        stats.locations[i] = it->second;
+        continue;
+      }
       // Hash hit: confirm with a full byte comparison against stored data.
-      int rfd = ::open(segment_path(blocks_dir_, it->second.segment_id).c_str(), O_RDONLY);
-      if (rfd < 0) throw_errno("open segment for dedup verify", errno);
+      auto rfd = get_read_fd(it->second.segment_id);
       std::vector<uint8_t> stored(static_cast<size_t>(size));
       uint64_t ro = it->second.offset;
-      bool ok = read_exact(rfd, stored.data(), static_cast<size_t>(size), ro);
-      ::close(rfd);
+      bool ok = read_exact(rfd->fd, stored.data(), static_cast<size_t>(size), ro);
       if (ok && std::memcmp(stored.data(), payload, static_cast<size_t>(size)) == 0) {
         ++stats.blocks_dedup;
         stats.status[i] = 1;
@@ -285,10 +324,10 @@ BlockStore::PutStats BlockStore::put_blocks(const std::vector<BlockId>& ids,
     stats.bytes_written += size + kEntryHeaderSize;
   }
 
-  if (::fsync(fd) != 0) {
+  if (::fdatasync(fd) != 0) {
     int e = errno;
     ::close(fd);
-    throw_errno("fsync segment", e);
+    throw_errno("fdatasync segment", e);
   }
   ::close(fd);
   return stats;
@@ -299,16 +338,20 @@ void BlockStore::register_location(const BlockId& id, BlockLocation loc) {
   index_.emplace(id, std::move(loc));
 }
 
-bool BlockStore::probe(const BlockId& id, const uint8_t* payload, uint64_t size) {
-  std::lock_guard<std::mutex> lk(mu_);
-  auto it = index_.find(id);
-  if (it == index_.end()) return false;
-  int rfd = ::open(segment_path(blocks_dir_, it->second.segment_id).c_str(), O_RDONLY);
-  if (rfd < 0) throw_errno("open segment for probe", errno);
+bool BlockStore::probe(const BlockId& id, const uint8_t* payload, uint64_t size,
+                       bool verify_bytes) {
+  BlockLocation loc;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = index_.find(id);
+    if (it == index_.end()) return false;
+    if (!verify_bytes) return true;
+    loc = it->second;
+  }
+  auto rfd = get_read_fd(loc.segment_id);
   std::vector<uint8_t> stored(static_cast<size_t>(size));
-  uint64_t ro = it->second.offset;
-  bool ok = read_exact(rfd, stored.data(), static_cast<size_t>(size), ro);
-  ::close(rfd);
+  uint64_t ro = loc.offset;
+  bool ok = read_exact(rfd->fd, stored.data(), static_cast<size_t>(size), ro);
   if (!ok) throw_errno("probe read", errno);
   if (std::memcmp(stored.data(), payload, static_cast<size_t>(size)) != 0)
     throw std::runtime_error("probe: 128-bit hash collision suspected for id " + id.hex() +
@@ -324,14 +367,10 @@ const BlockLocation* BlockStore::find(const BlockId& id) const {
 
 void BlockStore::get_block(const BlockId& id, const BlockLocation& loc,
                            std::vector<uint8_t>& out) const {
-  std::string path = segment_path(blocks_dir_, loc.segment_id);
-  int fd = ::open(path.c_str(), O_RDONLY);
-  if (fd < 0) throw_errno("open segment " + path, errno);
-
+  auto rfd = get_read_fd(loc.segment_id);
   out.resize(static_cast<size_t>(loc.size));
   uint64_t off = loc.offset;
-  bool ok = read_exact(fd, out.data(), static_cast<size_t>(loc.size), off);
-  ::close(fd);
+  bool ok = read_exact(rfd->fd, out.data(), static_cast<size_t>(loc.size), off);
   if (!ok) throw std::runtime_error("get_block: short read for id " + id.hex());
 
   BlockId actual = hash_block(out.data(), out.size());

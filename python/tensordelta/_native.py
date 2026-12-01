@@ -11,6 +11,22 @@ class TensorDeltaError(RuntimeError):
     pass
 
 
+class TdEngineConfig(ctypes.Structure):
+    _fields_ = [
+        ("block_size", ctypes.c_uint64),
+        ("enable_delta", ctypes.c_int),
+        ("disable_dedup", ctypes.c_int),
+        ("enable_shuffle", ctypes.c_int),
+        ("predict_mode", ctypes.c_int),
+        ("verify_dedup_bytes", ctypes.c_int),
+        ("zstd_level", ctypes.c_int),
+        ("max_chain_depth", ctypes.c_uint64),
+        ("encode_threads", ctypes.c_int),
+        ("restore_threads", ctypes.c_int),
+        ("base_cache_bytes", ctypes.c_uint64),
+    ]
+
+
 def _find_library():
     """Locate libtensordelta.so: env override, repo build dir, or system."""
     env = os.environ.get("TENSORDELTA_LIB")
@@ -43,16 +59,39 @@ def load_library():
     lib.td_engine_open.argtypes = [
         ctypes.c_char_p, ctypes.c_uint64, ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
     ]
+    lib.td_engine_open_ex.restype = ctypes.c_void_p
+    lib.td_engine_open_ex.argtypes = [ctypes.c_char_p, ctypes.POINTER(TdEngineConfig)]
     lib.td_engine_close.restype = None
     lib.td_engine_close.argtypes = [ctypes.c_void_p]
+
+    lib.td_async_open.restype = ctypes.c_void_p
+    lib.td_async_open.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+    lib.td_async_close.restype = None
+    lib.td_async_close.argtypes = [ctypes.c_void_p]
+    lib.td_async_stage.restype = ctypes.c_int64
+    lib.td_async_stage.argtypes = [
+        ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_uint64),
+        ctypes.c_int, ctypes.POINTER(ctypes.c_double),
+    ]
+    lib.td_async_await.restype = ctypes.c_int64
+    lib.td_async_await.argtypes = [ctypes.c_void_p, ctypes.c_int64]
+    lib.td_async_durable.restype = ctypes.c_int
+    lib.td_async_durable.argtypes = [ctypes.c_void_p, ctypes.c_int64]
+    lib.td_async_drain.restype = ctypes.c_int
+    lib.td_async_drain.argtypes = [ctypes.c_void_p]
+    lib.td_async_in_flight.restype = ctypes.c_int64
+    lib.td_async_in_flight.argtypes = [ctypes.c_void_p]
+
     lib.td_save.restype = ctypes.c_int64
     lib.td_save.argtypes = [
         ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p,
         ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_uint64),
     ]
-    lib.td_restore_info.restype = ctypes.c_char_p
+    # Return raw void* so we can explicitly release heap strings with td_free_str.
+    lib.td_restore_info.restype = ctypes.c_void_p
     lib.td_restore_info.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
-    lib.td_restore_info_by_name.restype = ctypes.c_char_p
+    lib.td_restore_info_by_name.restype = ctypes.c_void_p
     lib.td_restore_info_by_name.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
     lib.td_restore.restype = ctypes.c_int
     lib.td_restore.argtypes = [
@@ -64,15 +103,25 @@ def load_library():
         ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p,
         ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_uint64),
     ]
-    lib.td_list_checkpoints.restype = ctypes.c_char_p
+    lib.td_list_checkpoints.restype = ctypes.c_void_p
     lib.td_list_checkpoints.argtypes = [ctypes.c_void_p]
     lib.td_last_error.restype = ctypes.c_char_p
     lib.td_free_str.restype = None
-    lib.td_free_str.argtypes = [ctypes.c_char_p]
+    lib.td_free_str.argtypes = [ctypes.c_void_p]
     lib.td_version.restype = ctypes.c_char_p
 
     _lib = lib
     return lib
+
+
+def take_c_str(lib, ptr):
+    """Copy a heap-allocated C string into Python bytes and free the C pointer."""
+    if not ptr:
+        return None
+    try:
+        return ctypes.string_at(ptr)
+    finally:
+        lib.td_free_str(ctypes.c_void_p(ptr))
 
 
 def check_call(lib, rc, what):
@@ -116,6 +165,9 @@ def build_meta(tensors):
 def np_dtype_from_str(dtype_str):
     m = {
         "float32": np.float32, "float64": np.float64, "float16": np.float16,
+        # NumPy has no native bfloat16; carry exact 16-bit payload as uint16
+        # (torch_adapter restores via .view(torch.bfloat16)).
+        "bfloat16": np.uint16,
         "int8": np.int8, "int16": np.int16, "int32": np.int32, "int64": np.int64,
         "uint8": np.uint8, "uint16": np.uint16, "uint32": np.uint32,
         "uint64": np.uint64, "bool": np.bool_,

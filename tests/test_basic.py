@@ -52,6 +52,36 @@ def main():
         assert {m["name"] for m in info} == {"w", "b", "idx", "flags"}
         assert info[0]["shape"] == (1024, 256), info
 
+        # async save + mutation-after-stage isolation
+        w2 = w1.copy()
+        w2[0, 0] += 3.5
+        snap_w2 = w2.copy()
+        seq, stage_ms = store.save_tensors_async({"w": w2, "b": b1}, "step_async")
+        assert stage_ms >= 0.0
+        w2[:] = -999.0  # mutate caller array immediately after stage() returns
+        store.drain()
+        assert store.is_durable(seq) is True
+        cid3 = store.await_checkpoint(seq)
+        assert cid3 >= 3
+        r2 = store.load_tensors(cid3)
+        assert np.array_equal(r2["w"], snap_w2), "async snapshot leaked caller mutation"
+
+    # Optional PyTorch bfloat16 + training state round-trip test
+    try:
+        import torch
+    except ImportError:
+        torch = None
+    if torch is not None:
+        bf_root = ROOT.parent / "td_py_bf16"
+        shutil.rmtree(bf_root, ignore_errors=True)
+        with Store(bf_root, block_size=64 * 1024, encode_threads=4) as store:
+            t0 = torch.randn(256, 128, dtype=torch.bfloat16)
+            cid = store.save_checkpoint({"bf": t0}, "bf16_v0")
+            raw = store.load_tensors(cid)
+            restored = torch.from_numpy(raw["bf"]).view(torch.bfloat16).reshape(t0.shape)
+            assert torch.equal(restored, t0), "bfloat16 round-trip mismatch"
+        shutil.rmtree(bf_root, ignore_errors=True)
+
     print("test_basic.py PASS")
     return 0
 

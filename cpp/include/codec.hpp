@@ -45,6 +45,14 @@ std::vector<uint8_t> sparse_decode(const uint8_t* enc, size_t n, size_t expected
 std::vector<uint8_t> wordvarint_encode(const uint8_t* src, size_t n);
 std::vector<uint8_t> wordvarint_decode(const uint8_t* enc, size_t enc_n, size_t expected_size);
 
+// --- Floating-point byte-plane shuffle (bit-exact lossless transpose) ---
+// Groups the p-th byte of every element together:
+//   dst[p * count + i] = src[i * elem_size + p],  count = n / elem_size
+// Any trailing (n % elem_size) bytes are copied verbatim at the end.
+// Supported elem_size: 2 (bf16/fp16), 4 (fp32), 8 (fp64); <= 1 is a plain copy.
+std::vector<uint8_t> byte_shuffle(const uint8_t* src, size_t n, uint8_t elem_size);
+std::vector<uint8_t> byte_unshuffle(const uint8_t* src, size_t n, uint8_t elem_size);
+
 // Number of nonzero bytes in [src, src+n) — used for decision diagnostics.
 uint64_t count_nonzero(const uint8_t* src, size_t n);
 

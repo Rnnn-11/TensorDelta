@@ -208,6 +208,35 @@ static void test_wordvarint_corruption_throws() {
   CHECK_THROWS(wordvarint_decode(enc.data(), enc.size() + 4, data.size()));
 }
 
+static void test_byte_shuffle_roundtrip() {
+  // Test all floating widths (2=bf16/fp16, 4=fp32, 8=fp64) and unaligned tails.
+  const size_t sizes[] = {0, 1, 2, 3, 4, 7, 15, 16, 31, 32, 33, 1023, 4099};
+  const uint8_t widths[] = {1, 2, 4, 8};
+  for (uint8_t w : widths) {
+    for (size_t n : sizes) {
+      auto data = gen(n, 300 + w * 17 + static_cast<uint32_t>(n));
+      auto shuf = byte_shuffle(data.data(), data.size(), w);
+      CHECK_EQ(shuf.size(), data.size());
+      auto back = byte_unshuffle(shuf.data(), shuf.size(), w);
+      CHECK_EQ(back.size(), data.size());
+      if (n > 0) CHECK(std::memcmp(back.data(), data.data(), n) == 0);
+    }
+  }
+  // Verify plane grouping for fp32: high byte (plane 3) all zeros stays contiguous.
+  const size_t count = 1024;
+  std::vector<uint8_t> fp(count * 4, 0);
+  for (size_t i = 0; i < count; ++i) {
+    fp[i * 4 + 0] = static_cast<uint8_t>(i & 0xFF);
+    fp[i * 4 + 1] = static_cast<uint8_t>((i * 3) & 0xFF);
+    fp[i * 4 + 2] = static_cast<uint8_t>((i * 7) & 0xFF);
+    fp[i * 4 + 3] = 0x00;  // identical exponent+sign plane
+  }
+  auto sh = byte_shuffle(fp.data(), fp.size(), 4);
+  for (size_t i = 0; i < count; ++i) CHECK_EQ(sh[3 * count + i], uint8_t(0));
+  auto un = byte_unshuffle(sh.data(), sh.size(), 4);
+  CHECK(std::memcmp(un.data(), fp.data(), fp.size()) == 0);
+}
+
 int main() {
   int rc = 0;
   rc |= run_suite("test_codec", [] {
@@ -221,6 +250,7 @@ int main() {
     test_wordvarint_roundtrip();
     test_wordvarint_worst_case();
     test_wordvarint_corruption_throws();
+    test_byte_shuffle_roundtrip();
     test_sparse_corruption_throws();
   });
   return rc;

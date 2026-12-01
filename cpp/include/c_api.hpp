@@ -20,11 +20,41 @@ extern "C" {
 #endif
 
 typedef void* td_handle;
+typedef void* td_async_handle;
+
+typedef struct {
+  uint64_t block_size;
+  int enable_delta;         // 0 = dedup-only, 1 = adaptive deltas
+  int disable_dedup;        // 1 = true full rewrite baseline
+  int enable_shuffle;       // 1 = dtype-aware float byte-plane shuffle
+  int predict_mode;         // 1 = sample-based candidate gating
+  int verify_dedup_bytes;   // 1 = full read-back verify, 0 = trust 128-bit hash
+  int zstd_level;           // default 3
+  uint64_t max_chain_depth; // default 10
+  int encode_threads;       // >= 1 (0 = hardware_concurrency)
+  int restore_threads;      // 0 = follow encode_threads
+  uint64_t base_cache_bytes;// 0 = disable cache
+} td_engine_config;
 
 // enable_delta: 0 = dedup-only, 1 = adaptive deltas.
 td_handle td_engine_open(const char* root, uint64_t block_size, int enable_delta,
                          int zstd_level, uint64_t max_chain_depth);
+td_handle td_engine_open_ex(const char* root, const td_engine_config* cfg);
 void td_engine_close(td_handle h);
+
+// Async writer C ABI (mirrors td::AsyncWriter).
+td_async_handle td_async_open(td_handle engine, uint64_t queue_depth);
+void td_async_close(td_async_handle ah);
+// Returns job_seq >= 1 on success, -1 on error.
+int64_t td_async_stage(td_async_handle ah, const char* name, const char* tensors_meta,
+                       const void* const* datas, const uint64_t* nbytes,
+                       int timeout_ms, double* stage_ms_out);
+// Blocks until durable/failed; returns checkpoint_id >= 1 on success, -1 on error.
+int64_t td_async_await(td_async_handle ah, int64_t job_seq);
+// Returns 1 if durable, 0 if pending/failed, -1 on invalid handle/seq.
+int td_async_durable(td_async_handle ah, int64_t job_seq);
+int td_async_drain(td_async_handle ah);
+int64_t td_async_in_flight(td_async_handle ah);
 
 // Deep-copies inside the engine (safe: caller may free buffers on return).
 int64_t td_save(td_handle h, const char* name, const char* tensors_meta,
