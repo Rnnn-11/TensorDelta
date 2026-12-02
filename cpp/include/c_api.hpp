@@ -34,6 +34,9 @@ typedef struct {
   int encode_threads;       // >= 1 (0 = hardware_concurrency)
   int restore_threads;      // 0 = follow encode_threads
   uint64_t base_cache_bytes;// 0 = disable cache
+  int force_strategy;       // -1 = adaptive (default); else a DeltaStrategy
+                            // value (1=xor+zstd, 2=xor+sparse, 3=xor+sparse
+                            // +zstd, 4=xor+wordvarint, 5=xor+shuffle+zstd)
 } td_engine_config;
 
 // enable_delta: 0 = dedup-only, 1 = adaptive deltas.
@@ -59,6 +62,26 @@ int64_t td_async_in_flight(td_async_handle ah);
 // Deep-copies inside the engine (safe: caller may free buffers on return).
 int64_t td_save(td_handle h, const char* name, const char* tensors_meta,
                 const void* const* datas, const uint64_t* nbytes);
+
+// Save with per-phase timing/cost stats (algorithm-effectiveness benches).
+// All fields are zeroed then filled on success; timing granularity is ms.
+typedef struct {
+  double encode_ms;      // candidate encoding (parallel phase, cumulative CPU)
+  double encode_wall_ms; // wall time of the encode phase
+  double probe_ms;       // dedup probes
+  double base_ms;        // delta base materialization (cache/chain walk)
+  double batch_put_ms;   // content+delta batch writes incl. fsync
+  double manifest_ms;    // manifest serialize + fsync + rename
+  uint64_t logical_bytes;
+  uint64_t content_bytes;
+  uint64_t delta_bytes;
+  uint64_t blocks_ref;
+  uint64_t blocks_delta;
+  uint64_t blocks_full;
+} td_save_stats;
+int64_t td_save_ex(td_handle h, const char* name, const char* tensors_meta,
+                   const void* const* datas, const uint64_t* nbytes,
+                   td_save_stats* stats_out);
 
 // Resolve a checkpoint name to its latest committed ID, or -1 if missing.
 int64_t td_checkpoint_id_by_name(td_handle h, const char* name);

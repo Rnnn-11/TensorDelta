@@ -44,6 +44,7 @@ class Store:
         encode_threads=1,
         restore_threads=0,
         base_cache_bytes=1 << 30,
+        force_strategy=-1,
         async_queue_depth=2,
     ):
         lib = load_library()
@@ -63,6 +64,7 @@ class Store:
             encode_threads=int(encode_threads),
             restore_threads=int(restore_threads),
             base_cache_bytes=int(base_cache_bytes),
+            force_strategy=int(force_strategy),
         )
         self._handle = lib.td_engine_open_ex(self.root.encode(), ctypes.byref(cfg))
         if not self._handle:
@@ -156,6 +158,26 @@ class Store:
         )
         check_call(lib, rc if rc < 0 else 0, "td_save")
         return int(rc)
+
+    def save_tensors_stats(self, arrays, name, dtypes=None, shapes=None):
+        """save_tensors + per-phase engine stats (algorithm-effectiveness
+        benches). Returns (checkpoint_id, dict of timings/counters)."""
+        lib = self.lib
+        from ._native import TdSaveStats
+        names, metas, datas, nbytes_arr, _keepalive = self._pack_arrays(
+            arrays, dtypes=dtypes, shapes=shapes
+        )
+        st = TdSaveStats()
+        rc = lib.td_save_ex(
+            self._handle, name.encode(),
+            build_meta(metas),
+            datas if names else None,
+            nbytes_arr if names else None,
+            ctypes.byref(st),
+        )
+        check_call(lib, rc if rc < 0 else 0, "td_save_ex")
+        stats = {f: getattr(st, f) for f, _ in TdSaveStats._fields_}
+        return int(rc), stats
 
     # ---------- async save ----------
     def save_tensors_async(self, arrays, name, dtypes=None, shapes=None, timeout_ms=0):

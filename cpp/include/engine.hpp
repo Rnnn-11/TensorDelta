@@ -31,7 +31,7 @@ struct EngineParams {
   double min_gain = 0.02;         // delta payload must be >= 2% smaller than full
   uint32_t max_chain_depth = 10;  // deeper deltas are rebased to Full
   size_t sparse_gap = 16;
-  int force_strategy = -1;        // -1 = adaptive; 0..4 = force DeltaStrategy (experiments)
+  int force_strategy = -1;        // -1 = adaptive; 1..5 = force DeltaStrategy (experiments)
   uint64_t base_cache_budget = 1ull << 30;  // bytes of cached delta bases; 0 disables
   bool disable_dedup = false;     // true-full-rewrite baseline: every block stored,
                                   // duplicates allowed (no Ref, no index entries)

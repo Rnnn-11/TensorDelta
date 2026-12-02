@@ -11,6 +11,23 @@ class TensorDeltaError(RuntimeError):
     pass
 
 
+class TdSaveStats(ctypes.Structure):
+    _fields_ = [
+        ("encode_ms", ctypes.c_double),
+        ("encode_wall_ms", ctypes.c_double),
+        ("probe_ms", ctypes.c_double),
+        ("base_ms", ctypes.c_double),
+        ("batch_put_ms", ctypes.c_double),
+        ("manifest_ms", ctypes.c_double),
+        ("logical_bytes", ctypes.c_uint64),
+        ("content_bytes", ctypes.c_uint64),
+        ("delta_bytes", ctypes.c_uint64),
+        ("blocks_ref", ctypes.c_uint64),
+        ("blocks_delta", ctypes.c_uint64),
+        ("blocks_full", ctypes.c_uint64),
+    ]
+
+
 class TdEngineConfig(ctypes.Structure):
     _fields_ = [
         ("block_size", ctypes.c_uint64),
@@ -24,6 +41,7 @@ class TdEngineConfig(ctypes.Structure):
         ("encode_threads", ctypes.c_int),
         ("restore_threads", ctypes.c_int),
         ("base_cache_bytes", ctypes.c_uint64),
+        ("force_strategy", ctypes.c_int),
     ]
 
 
@@ -84,6 +102,12 @@ def load_library():
     lib.td_async_in_flight.argtypes = [ctypes.c_void_p]
 
     lib.td_save.restype = ctypes.c_int64
+    lib.td_save_ex.restype = ctypes.c_int64
+    lib.td_save_ex.argtypes = [
+        ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(TdSaveStats),
+    ]
     lib.td_save.argtypes = [
         ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p,
         ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_uint64),

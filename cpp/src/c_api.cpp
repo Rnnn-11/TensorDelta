@@ -159,6 +159,7 @@ td_handle td_engine_open_ex(const char* root, const td_engine_config* cfg) {
       p.encode_threads = cfg->encode_threads;
       p.restore_threads = cfg->restore_threads;
       p.base_cache_budget = cfg->base_cache_bytes;
+      p.force_strategy = cfg->force_strategy;
     }
     return static_cast<td_handle>(new Engine(root ? root : "", p));
   } catch (const std::exception& e) {
@@ -284,17 +285,51 @@ int64_t td_async_in_flight(td_async_handle ah) {
   return static_cast<int64_t>(static_cast<CAsyncWriter*>(ah)->writer.in_flight());
 }
 
+namespace {
+int64_t save_impl(td_handle h, const char* name, const char* tensors_meta,
+                  const void* const* datas, const uint64_t* nbytes,
+                  td_save_stats* stats_out) {
+  std::vector<TensorData> tensors;
+  std::string err;
+  if (!build_tensors(tensors_meta, datas, nbytes, tensors, err)) {
+    set_error(err);
+    return -1;
+  }
+  SaveResult r = static_cast<Engine*>(h)->save(name ? name : "", tensors);
+  if (stats_out) {
+    stats_out->encode_ms = r.delta.encode_ms;
+    stats_out->encode_wall_ms = r.delta.encode_wall_ms;
+    stats_out->probe_ms = r.delta.probe_ms;
+    stats_out->base_ms = r.delta.base_ms;
+    stats_out->batch_put_ms = r.delta.batch_put_ms;
+    stats_out->manifest_ms = r.delta.manifest_ms;
+    stats_out->logical_bytes = r.logical_bytes;
+    stats_out->content_bytes = r.bytes_written;
+    stats_out->delta_bytes = r.delta.delta_bytes_written;
+    stats_out->blocks_ref = r.blocks_dedup;
+    stats_out->blocks_delta = r.delta.blocks_delta;
+    stats_out->blocks_full = r.delta.blocks_full_new;
+  }
+  return static_cast<int64_t>(r.checkpoint_id);
+}
+}  // namespace
+
 int64_t td_save(td_handle h, const char* name, const char* tensors_meta,
                 const void* const* datas, const uint64_t* nbytes) {
   try {
-    std::vector<TensorData> tensors;
-    std::string err;
-    if (!build_tensors(tensors_meta, datas, nbytes, tensors, err)) {
-      set_error(err);
-      return -1;
-    }
-    SaveResult r = static_cast<Engine*>(h)->save(name ? name : "", tensors);
-    return static_cast<int64_t>(r.checkpoint_id);
+    return save_impl(h, name, tensors_meta, datas, nbytes, nullptr);
+  } catch (const std::exception& e) {
+    set_error(e.what());
+    return -1;
+  }
+}
+
+int64_t td_save_ex(td_handle h, const char* name, const char* tensors_meta,
+                   const void* const* datas, const uint64_t* nbytes,
+                   td_save_stats* stats_out) {
+  try {
+    if (stats_out) std::memset(stats_out, 0, sizeof(*stats_out));
+    return save_impl(h, name, tensors_meta, datas, nbytes, stats_out);
   } catch (const std::exception& e) {
     set_error(e.what());
     return -1;

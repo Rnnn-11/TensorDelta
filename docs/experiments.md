@@ -290,8 +290,12 @@ restart_checks_rank*.jsonl、checkpoint_events.jsonl）。
 | LoRA（3×629 MiB） | torch.save | 1887 MiB | 100.0% | 4.8 s | 5.0 s | 2.3 s |
 | LoRA | **TensorDelta** | **493 MiB** | **26.2%** | 5.0 s | **0.75 s（6.6×）** | 2.3 s |
 
-- LoRA 底座一次性占用 ≈ 474 MiB（冻结底座经去重只存一份），后续每版
-  增量 ≈ 10 MiB（adapter + 优化器状态 + 8 rank RNG/sampler 状态）。
+- **LoRA 占用口径（避免误读）**：完整可独立恢复的 checkpoint 需
+  `S_total = S_base_once + S_adapter_ckpts`——冻结底座经去重只存一份
+  ≈ 474 MiB，adapter 侧增量（adapter 权重 + 优化器状态 + 8 rank
+  RNG/sampler 状态）3 版合计 19.2 MiB（每版 ≈ 6.4 MiB）。上表 LoRA 的
+  493 MiB 即 S_total；"19.2 MB" 是不含底座的**增量**占用，不能与完整
+  checkpoint 直接比较。
 - 全参节省 25.2%（相邻版本模型差分的 XOR 可压缩性）。
 
 **真实 8 卡重启**（torchrun 新进程，从 TensorDelta step08 加载）：
