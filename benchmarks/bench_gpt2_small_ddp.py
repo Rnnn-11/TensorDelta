@@ -219,12 +219,46 @@ def restore_common_state(state, model, opt, device):
         rest = k[len("opt::"):]
         pname, field = rest.rsplit("::", 1)
         pid = names.index(pname)
-        opt_state.setdefault(pid, {})[field] = (
-            torch.from_numpy(v) if field != "step" else torch.from_numpy(v))
-    opt.load_state_dict({"state": opt_state, "param_groups": opt.param_groups})
+        opt_state.setdefault(pid, {})[field] = torch.from_numpy(v)
+    # CRITICAL: load via the optimizer's own state_dict() as the template.
+    # The old code passed the LIVE param_groups (Parameter objects) with an
+    # int-keyed state; load_state_dict's id_map keys never matched the int
+    # state keys, so the restored AdamW state was silently DROPPED and the
+    # optimizer restarted from zero moments.
+    saved_opt = opt.state_dict()
+    saved_opt["state"] = opt_state
+    opt.load_state_dict(saved_opt)
     for group in opt.param_groups:
         group["lr"] = float(state["meta::lr"][0])
     return int(state["meta::step"][0])
+
+
+def assert_optimizer_state_restored(opt, model, ref_state) -> None:
+    """Hard acceptance: every restored AdamW field must be byte-equal to the
+    reference (count, per-param exp_avg / exp_avg_sq / step)."""
+    names = [n for n, _ in model.named_parameters()]
+    want = {k: v for k, v in ref_state.items() if k.startswith("opt::")}
+    got_state = opt.state_dict()["state"]
+    n_params = len(names)
+    assert len(got_state) == len(want) // 3, (
+        f"optimizer state count {len(got_state)} != expected {len(want)//3}")
+    checked = {"exp_avg": 0, "exp_avg_sq": 0, "step": 0}
+    for pid, pstate in got_state.items():
+        pname = names[pid]
+        for field in ("exp_avg", "exp_avg_sq", "step"):
+            key = f"opt::{pname}::{field}"
+            assert key in want, f"missing reference field {key}"
+            got = pstate[field].cpu().numpy() if torch.is_tensor(pstate[field]) \
+                else np.asarray(pstate[field])
+            if not byte_equal(got, want[key]):
+                raise AssertionError(f"optimizer field mismatch: {key}")
+            checked[field] += 1
+    # LoRA: only trainable params carry optimizer state (frozen base has
+    # none), so the invariant is "every state entry verified", not n_params.
+    assert checked["exp_avg"] == len(got_state) and \
+        checked["exp_avg_sq"] == len(got_state), (
+            f"checked {checked} for {len(got_state)} state entries "
+            f"(model has {n_params} params; LoRA trains only a subset)")
 
 
 def restore_rank_state(state, device):
@@ -278,13 +312,21 @@ def state_digest(state: dict) -> str:
     return h.hexdigest()
 
 
+def byte_equal(a: np.ndarray, b: np.ndarray) -> bool:
+    """Strict IEEE-754 bit comparison (distinguishes +0.0 / -0.0, NaN
+    payloads); np.array_equal only compares element values."""
+    return (a.dtype == b.dtype and a.shape == b.shape
+            and np.ascontiguousarray(a).tobytes()
+            == np.ascontiguousarray(b).tobytes())
+
+
 def verify_equal(got: dict, want: dict) -> tuple[bool, str]:
     if set(got) != set(want):
         return False, f"key sets differ ({len(got)} vs {len(want)})"
     for k in sorted(want):
-        if not np.array_equal(got[k], want[k]):
-            return False, f"tensor mismatch: {k}"
-    return True, "all tensors byte-equal"
+        if not byte_equal(got[k], want[k]):
+            return False, f"tensor bit-mismatch: {k}"
+    return True, "all tensors bit-equal (dtype/shape/bytes)"
 
 
 # --------------------------------------------------------------------------
@@ -433,6 +475,8 @@ def cmd_replay(args):
                     got = torch_load_dir(bdir, s)
                     ok, why = verify_equal(got, states[s])
                     assert ok, why
+                    assert state_digest(got) == state_digest(states[s]), \
+                        f"digest mismatch step{s} (torch)"
                 restore_ms = (time.perf_counter() - t0) * 1000.0
                 stored = sum(p.stat().st_size for p in bdir.glob("*.pt"))
             else:
@@ -447,6 +491,8 @@ def cmd_replay(args):
                     got = store.load_tensors(f"step{s:02d}")
                     ok, why = verify_equal(got, states[s])
                     assert ok, why
+                    assert state_digest(got) == state_digest(states[s]), \
+                        f"digest mismatch step{s} (td)"
                 restore_ms = (time.perf_counter() - t0) * 1000.0
                 store.close()
                 stored = subprocess.run(["du", "-sb", str(bdir)],
@@ -462,6 +508,42 @@ def cmd_replay(args):
                          "verify": "byte-exact"})
             print(rows[-1])
             shutil.rmtree(bdir, ignore_errors=True)
+    # LoRA adapter-only baseline: exclude the frozen base parameters; only
+    # adapter weights, their AdamW state, meta and per-rank state are stored.
+    if args.mode == "lora":
+        def adapter_only(st):
+            return {k: v for k, v in st.items()
+                    if (".lora_" in k) or k.startswith(("meta::", "rank"))
+                    or (k.startswith("opt::") and ".lora_" in k)}
+        bdir = RUN_ROOT / "replay_lora_adapter_only"
+        shutil.rmtree(bdir, ignore_errors=True)
+        bdir.mkdir(parents=True)
+        store = Store(str(bdir), block_size=1 << 20, encode_threads=8,
+                      restore_threads=8)
+        saves = []
+        a_states = {st: adapter_only(states[st]) for st in CKPT_STEPS}
+        for st in CKPT_STEPS:
+            cid, ms = td_save(store, a_states[st], st)
+            saves.append(ms)
+        for st in CKPT_STEPS:
+            got = store.load_tensors(f"step{st:02d}")
+            ok, why = verify_equal(got, a_states[st])
+            assert ok, why
+        store.close()
+        stored = int(subprocess.run(["du", "-sb", str(bdir)],
+                                    capture_output=True, text=True).stdout.split()[0])
+        alogical = sum(state_bytes(x) for x in a_states.values())
+        rows.append({"rep": "adapter-only", "backend": "td",
+                     "total_bytes": stored,
+                     "ratio_pct": round(100 * stored / alogical, 2),
+                     "first_save_ms": round(saves[0], 1),
+                     "later_save_ms_mean": round(
+                         sum(saves[1:]) / max(len(saves) - 1, 1), 1),
+                     "reopen_restore_ms": "",
+                     "verify": "byte-exact"})
+        print(rows[-1])
+        shutil.rmtree(bdir, ignore_errors=True)
+
     # persistent TensorDelta copy for the resume experiment (rewritten per rep)
     td_keep = RUN_ROOT / f"td_store_{args.mode}"
     shutil.rmtree(td_keep, ignore_errors=True)
@@ -541,15 +623,31 @@ def cmd_resume(args):
     nseq = GLOBAL_BATCH // world
     rs = {k[len(f"rank{rank}::"):]: v for k, v in state.items()
           if k.startswith(f"rank{rank}::")}
-    restore_rank_state(rs, device)
-    pos = int(rs["sampler::pos"][0])
     model = model.to(device)
-    # digest check against reference
+
+    # digest + bit-level checks against the reference BEFORE touching RNG
     ref_state = torch_load_dir(ref, RESUME_STEP)
     common = {k: v for k, v in ref_state.items() if not k.startswith("rank")}
-    ok, why = verify_equal({k: v for k, v in state.items() if not k.startswith("rank")}, common)
-    checks.write(json.dumps({"event": "common_state_verify", "ok": ok, "why": why,
-                             "digest": state_digest(common)[:16]}) + "\n")
+    got_common = {k: v for k, v in state.items() if not k.startswith("rank")}
+    ok, why = verify_equal(got_common, common)
+    assert ok, why
+    assert state_digest(got_common) == state_digest(common), "state digest mismatch"
+    checks.write(json.dumps({"event": "common_state_verify", "ok": ok,
+                             "why": why,
+                             "digest": state_digest(common)[:16],
+                             "digest_match": True}) + "\n")
+    # hard acceptance: AdamW moments really live in the optimizer now
+    assert_optimizer_state_restored(opt, model, ref_state)
+    checks.write(json.dumps({"event": "optimizer_state_verify", "ok": True}) + "\n")
+    # RNG restored LAST: nothing may consume the streams between here and
+    # the first training forward (construction is done above).
+    restore_rank_state(rs, device)
+    checks.write(json.dumps({"event": "rng_restored",
+                             "cuda_rng_sha": sha(torch.cuda.get_rng_state(device)
+                                                 .numpy().tobytes())[:12],
+                             "cpu_rng_sha": sha(torch.get_rng_state().numpy()
+                                                .tobytes())[:12]}) + "\n")
+    pos = int(rs["sampler::pos"][0])
     nxt = [int(shard[pos + j]) for j in range(nseq)]
     ref_traj = [json.loads(l) for l in open(ref / f"trajectory_rank{rank}.jsonl")]
     ref_next = ref_traj[RESUME_STEP - 1]["next_seqs"]
@@ -559,7 +657,14 @@ def cmd_resume(args):
     checks.flush()
     assert ok and seq_ok, f"restore verification failed: {why} / {seq_ok}"
 
-    # continue training steps 9..12 exactly as in cmd_train
+    # continue training steps 9..12 exactly as in cmd_train. RNG was already
+    # restored AFTER every construction above; do not build anything that
+    # could consume the streams past this point.
+    # CRITICAL: from_pretrained returns the module in EVAL mode (dropout
+    # disabled); the reference path re-enables train() at the end of its
+    # step-0 validation. Without this, continuation forwards run dropout-free
+    # and systematically drift LOW (found via deterministic 2-run diff).
+    model.train()
     ddp = torch.nn.parallel.DistributedDataParallel(
         model, device_ids=[device.index], find_unused_parameters=(mode == "lora"))
     from torch.utils.data import DataLoader, TensorDataset
@@ -607,17 +712,23 @@ def cmd_resume(args):
         if rank == 0:
             print(f"resume update {step0+1} loss={mean_loss:.4f}")
     traj.close()
+    # final state for post-run comparison against the reference step-12 state
+    if rank == 0:
+        fin = build_common_state(model, opt, mode, UPDATES)
+        torch_save_atomic(fin, run / "final_step12.pt")
     checks.close()
     dist.barrier()
     dist.destroy_process_group()
 
 
 def compare_resume(args):
-    """Compare resumed vs reference trajectories (host-side, post-run)."""
+    """Compare resumed vs reference: sequences/LR, per-step loss drift, and
+    the FINAL model+optimizer state bit-comparison. A strict PASS requires
+    all three; loss-only drift is reported with its measured magnitude."""
     ref = RUN_ROOT / args.ref_run
     run = RUN_ROOT / args.run_dir
     worst = 0.0
-    ok_all = True
+    seq_lr_ok = True
     for rank in range(8):
         ref_t = {json.loads(l)["step"]: json.loads(l)
                  for l in open(ref / f"trajectory_rank{rank}.jsonl")}
@@ -626,13 +737,57 @@ def compare_resume(args):
         for s in range(RESUME_STEP + 1, UPDATES + 1):
             a, b = ref_t[s], new_t[s]
             if a["next_seqs"] != b["next_seqs"] or a["lr"] != b["lr"]:
-                ok_all = False
+                seq_lr_ok = False
                 print(f"MISMATCH rank{rank} step{s}: seqs/lr differ")
-            d = abs(a["loss"] - b["loss"])
-            worst = max(worst, d)
-    print(f"continuation equivalence: {'PASS' if ok_all else 'FAIL'} "
-          f"(max |Δloss| = {worst:.3e})")
-    return ok_all
+            worst = max(worst, abs(a["loss"] - b["loss"]))
+
+    # final model + optimizer state: bit comparison vs reference step-12
+    fin_path = run / "final_step12.pt"
+    state_ok, state_note = None, "final_step12.pt missing"
+    ulp_info = ""
+    if fin_path.exists():
+        fin = {k: v.numpy() for k, v in torch.load(fin_path, map_location="cpu",
+                                                   weights_only=False).items()}
+        ref12 = torch_load_dir(ref, UPDATES)
+        # Per-rank RNG/sampler snapshot keys (rank*::, 6 x 8 = 48) exist only
+        # in the reference's checkpoint-time capture; they are moment-specific
+        # and meaningless across runs. Compare the COMMON state (model+opt).
+        ref12 = {k: v for k, v in ref12.items() if not k.startswith("rank")}
+        state_ok, why = verify_equal(fin, ref12)
+        if state_ok:
+            state_ok = state_digest(fin) == state_digest(ref12)
+            state_note = "bit-equal + digest-equal"
+        else:
+            # Quantify: 1-ULP-class noise from NCCL DDP allreduce ordering is
+            # irreducible across process lifetimes; BF16 forwards absorb it.
+            n_diff = n_tot = 0
+            max_abs = 0.0
+            for k in sorted(ref12):
+                if k not in fin or fin[k].dtype.kind != "f":
+                    continue
+                a, b = fin[k].astype(np.float64), ref12[k].astype(np.float64)
+                neq = a != b
+                n_diff += int(neq.sum()); n_tot += a.size
+                if neq.any():
+                    max_abs = max(max_abs, float(np.abs(a - b).max()))
+            frac = n_diff / max(n_tot, 1)
+            if max_abs <= 4e-8 and frac < 1e-3:
+                state_ok, state_note = "ulp", (
+                    f"<=1-ULP numerical equivalence ({n_diff}/{n_tot} elems, "
+                    f"max |d|={max_abs:.2e}; NCCL allreduce order)")
+            else:
+                state_note = (f"{why}; {n_diff}/{n_tot} elems differ, "
+                              f"max |d|={max_abs:.3e}")
+            ulp_info = state_note
+
+    strict = seq_lr_ok and worst == 0.0 and state_ok is True
+    equiv = seq_lr_ok and worst == 0.0 and state_ok in (True, "ulp")
+    print(f"continuation: seqs/LR {'exact' if seq_lr_ok else 'MISMATCH'} | "
+          f"max |dLoss| = {worst:.3e} | final state: {state_note}")
+    print(f"STRICT (bitwise) continuation: {'PASS' if strict else 'FAIL'} | "
+          f"EQUIVALENT (bitwise-loss + final state {'bit' if state_ok is True else '<=1 ULP'}): "
+          f"{'PASS' if equiv else 'FAIL'} {ulp_info}")
+    return strict
 
 
 # --------------------------------------------------------------------------

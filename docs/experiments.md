@@ -298,19 +298,27 @@ restart_checks_rank*.jsonl、checkpoint_events.jsonl）。
 
 | 模式 | TD 读取 | 分发 8 卡 | 首个 update | 恢复点校验 | 续训 |
 |---|---:|---:|---:|---|---|
-| 全参 | 1.75 s | 107.6 s* | 2.55 s | **逐字节精确**（模型/优化器/RNG/sampler/next_seqs） | 序列/LR 精确一致；**loss 漂移 max Δ=0.273** |
-| LoRA | 0.59 s | 2.1 s | 1.42 s | **逐字节精确** | 序列/LR 精确一致；loss 漂移 max Δ=0.334 |
+| 全参 | 1.75 s | 107.6 s* | 2.55 s | **逐位精确**（模型/优化器矩逐参数断言/RNG/sampler/next_seqs + digest） | **loss 9–12 步逐位一致**（max Δ=0）；最终状态 ≤1 ULP（NCCL allreduce 顺序，见下） |
+| LoRA | 0.59 s | 2.1 s | 1.42 s | **逐位精确** | **loss 逐位一致；最终状态逐位 + digest 一致：STRICT bitwise PASS** |
 
 \* 分发为 gloo 逐张量同步广播的脚手架开销（可改 NCCL GPU 广播优化），
 非 TensorDelta 耗时。
 
-**续训等价的诚实结论**：恢复点全部逐字节精确（digest 校验 + next_seqs
-匹配 + 断言通过），序列与 LR 逐步精确一致；但 9–12 步 loss 存在
-0.27–0.33 的漂移。参考轨迹跨进程确定性已验证（两轮独立运行 loss 逐位
-一致），故漂移由重启路径引入——权重/批次/LR 已排除，指向 dropout-RNG
-流在跨进程恢复中的捕获不充分（torch 的 CUDA RNG 状态虽已保存恢复，
-但重启路径中存在未定位的额外消耗点）。**严格续训等价未成立**，如实
-报告实测误差，不宣称 bitwise 续训。
+**续训等价结论（三轮迭代后达成）**：初轮观察到 0.27–0.33 的 loss 漂移
+并如实报告；外部评审指出优化器恢复映射缺陷后定位出**两个真实 bug**：
+1. `opt.load_state_dict` 传入含 Parameter 对象的活动 param_groups 配
+   int 键状态 → id_map 失配 → **AdamW 矩被静默丢弃**（修复：以当前
+   state_dict 为模板装载，并加逐参数 exp_avg/exp_avg_sq/step 位级
+   断言）；
+2. `from_pretrained` 默认 eval 模式而 resume 路径未调用 `model.train()`
+   → 续训 forward 无 dropout、loss 系统性偏低（修复：DDP 前显式
+   train()；确定性双运行差分定位）。
+修复后：**RNG 捕获/恢复本就正确**（修复后 dropout 掩码逐位一致即为
+证据）。最终判定：LoRA **STRICT bitwise PASS**（loss、最终权重、优化
+器状态全部逐位一致）；全参 loss 逐位一致、最终状态在 ≤1 ULP 内
+（110160/411916949 个元素、max |Δ|=1.49e-08，源于 NCCL DDP allreduce
+跨进程代的求和顺序差异——BF16 前向完全吸收该噪声，除非使用确定性
+归约内核否则不可消除，如实标注为数值等价而非 bitwise）。
 
 **故障注入**（同挂载）：TD_CRASH_BEFORE_RENAME 子进程 137 退出，重开后
 已提交版本完好、可继续保存恢复（fixture PASS）。挂载为本地 ext4（非

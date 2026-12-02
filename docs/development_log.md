@@ -411,3 +411,26 @@ NCCL 无 CPU 后端（gloo 组）、对象广播就地语义（列表读回）�
 
 **预计耗时**：约 4 小时（累计约 66.5 小时 / 60 小时，超支来自六轮评审
 响应与本实验）。
+
+## 2026-12-02 GPT-2 实验评审响应：两个真 bug 修复，续训等价达成
+
+外部评审指出三个 P0，全部属实并修复：
+1. **优化器状态静默丢弃**（真 bug）：load_state_dict 用活动 param_groups
+   （Parameter 对象）配 int 键状态，id_map 全失配 → AdamW 矩丢失。
+   修复：以当前 state_dict 为模板；新增逐参数矩位级断言
+   （assert_optimizer_state_restored）。
+2. **验证口径**：np.array_equal → 位级 byte_equal（dtype/shape/tobytes，
+   区分 ±0.0）；replay/resume 增加 state_digest 双向断言。
+3. **compare 误报 PASS**：增加 loss 判据、最终模型+优化器状态位级比对、
+   三级判定（STRICT bitwise / EQUIVALENT(≤1 ULP) / FAIL）。
+
+**排障中独立定位第三个真 bug**：from_pretrained 默认 eval 模式且 resume
+未调用 model.train() → 续训无 dropout、loss 系统性偏低（确定性双运行
+差分定位：两次重启 loss 逐位复现 3.6566 → 模式错误而非数值噪声）。
+
+**最终结果**：LoRA **STRICT bitwise PASS**（loss/权重/优化器全逐位 +
+digest）；全参 loss 逐位一致、最终状态 ≤1 ULP（110160/411.9M 元素，
+NCCL allreduce 顺序差异，BF16 前向吸收）。LoRA adapter-only 回放基线：
+3 版共 19.2 MB。RNG 捕获本就正确的结论以 dropout 掩码逐位一致为证。
+
+**预计耗时**：约 3 小时（累计约 69.5 小时）。
