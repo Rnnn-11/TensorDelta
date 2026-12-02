@@ -189,23 +189,24 @@ def lora_base_once(store_dir: Path, states):
         _, adap = split(st)
         store.save_tensors(adap, f"step{i:02d}")
     total, seg, man = dir_bytes(store_dir)
-    restore_latest = verify_restore(store, f"step{len(states)-1:02d}",
-                                    states[-1])
-    # historical restore requires recombining base with old adapters
-    base_ref = {k: v for k, v in states[5].items()
-                if k.startswith("model::") and ".lora_" not in k}
-    t0 = time.perf_counter()
-    got_base = store.load_tensors("step00")
-    got_ad = store.load_tensors("step05")
-    merged = {**got_base, **got_ad}
-    ms = (time.perf_counter() - t0) * 1000
-    for k in sorted(states[5]):
-        if not byte_equal(merged[k], states[5][k]):
-            # opt::base fields absent in adapter-only versions by design;
-            # verify model+adapter fields only
-            if k.startswith("opt::") and ".lora_" not in k:
-                continue
-            raise AssertionError(f"base_once verify failed: {k}")
+
+    def merged_restore(idx):
+        t0 = time.perf_counter()
+        got_base = store.load_tensors("step00")
+        got_ad = store.load_tensors(f"step{idx:02d}")
+        merged = {**got_base, **got_ad}
+        ms = (time.perf_counter() - t0) * 1000
+        for k in sorted(states[idx]):
+            if not byte_equal(merged[k], states[idx][k]):
+                # opt::base fields absent in adapter-only versions by
+                # design; verify model+adapter fields only
+                if k.startswith("opt::") and ".lora_" not in k:
+                    continue
+                raise AssertionError(f"base_once verify failed idx={idx}: {k}")
+        return ms
+
+    restore_latest = merged_restore(len(states) - 1)
+    ms = merged_restore(5)
     store.close()
     return dict(total=total, seg=seg, man=man,
                 restore_latest_ms=restore_latest, restore_hist_ms=ms,
@@ -221,7 +222,15 @@ def cmd_space(args):
                             for st in states)
         logical_total = sum(sum(v.nbytes for v in st.values()) for st in states)
         mode = trace_name.split("_")[0]
+        done = set()
+        done_path = OUT / "raw" / f"space_{trace_name}.jsonl"
+        if done_path.exists():
+            for l in open(done_path):
+                done.add(json.loads(l)["algo"])
         for algo in args.algos:
+            if algo in done:
+                print(f"skip {trace_name}/{algo} (already recorded)")
+                continue
             t0 = time.perf_counter()
             timings = []
             if algo == "B2_fullcopy_zstd":
@@ -249,7 +258,7 @@ def cmd_space(args):
                     f.write(json.dumps(t, default=float) + "\n")
             shutil.rmtree(OUT / "raw" / f"{trace_name}_{algo}",
                           ignore_errors=True)
-        if mode == "lora":
+        if mode == "lora" and "LORA_BASE_ONCE" not in done:
             res = lora_base_once(OUT / "raw" / f"{trace_name}_base_once", states)
             row = dict(trace=trace_name, algo="LORA_BASE_ONCE",
                        versions=len(states), logical_bytes=logical_total,
@@ -350,8 +359,10 @@ def cmd_modes(args):
     files, states = load_trace(tdir)
     base = states[0]
     rng = np.random.default_rng(99)
-    for pattern in PATTERNS:
-        versions = [mutate(base, pattern, i, rng) for i in range(12)]
+    patterns = args.patterns or list(PATTERNS)
+    n_ver = args.mversions
+    for pattern in patterns:
+        versions = [mutate(base, pattern, i, rng) for i in range(n_ver)]
         logical = sum(sum(v.nbytes for v in st.values()) for st in versions)
         for algo in args.algos:
             if algo == "B2_fullcopy_zstd":
@@ -383,6 +394,8 @@ def main():
     ap.add_argument("--trace", default="full_s17")
     ap.add_argument("--algos", nargs="+", default=list(ALGOS))
     ap.add_argument("--reps", type=int, default=5)
+    ap.add_argument("--patterns", nargs="+", default=None)
+    ap.add_argument("--mversions", type=int, default=12)
     args = ap.parse_args()
     for sub in ("raw", "csv", "logs", "figures"):
         (OUT / sub).mkdir(parents=True, exist_ok=True)

@@ -1,0 +1,27 @@
+{"trace": "full_s17", "algo": "B1_fullcopy", "versions": 20, "logical_bytes": 32953356240, "physical_bytes": 32958854912, "segment_bytes": 32954342320, "manifest_bytes": 4512592, "saving_pct": -0.02, "restore_latest_ms": 2994.9, "restore_hist_ms": 3368.3, "elapsed_s": 446.7, "byte_verified": "PASS"}
+{"trace": "full_s17", "algo": "B2_fullcopy_zstd", "versions": 20, "logical_bytes": 32953356240, "physical_bytes": 30381617546, "segment_bytes": 30381617546, "manifest_bytes": 0, "saving_pct": 7.8, "restore_latest_ms": 9806.3, "restore_hist_ms": 7130.8, "elapsed_s": 278.8, "byte_verified": "PASS"}
+{"trace": "full_s17", "algo": "B3_dedup", "versions": 20, "logical_bytes": 32953356240, "physical_bytes": 29788070932, "segment_bytes": 29783558340, "manifest_bytes": 4512592, "saving_pct": 9.61, "restore_latest_ms": 33497.2, "restore_hist_ms": 29386.2, "elapsed_s": 483.5, "byte_verified": "PASS"}
+{"trace": "full_s17", "algo": "B4_xor_zstd", "versions": 20, "logical_bytes": 32953356240, "physical_bytes": 24283479768, "segment_bytes": 24278967176, "manifest_bytes": 4512592, "saving_pct": 26.31, "restore_latest_ms": 4444.8, "restore_hist_ms": 3038.0, "elapsed_s": 528.3, "byte_verified": "PASS"}
+{"trace": "full_s17", "algo": "B5_adaptive", "versions": 20, "logical_bytes": 32953356240, "physical_bytes": 24271762457, "segment_bytes": 24267249865, "manifest_bytes": 4512592, "saving_pct": 26.35, "restore_latest_ms": 3734.6, "restore_hist_ms": 2930.1, "elapsed_s": 459.9, "byte_verified": "PASS"}
+{"trace": "full_s17", "algo": "B6_shuffle_zstd", "versions": 20, "logical_bytes": 32953356240, "physical_bytes": 21789511273, "segment_bytes": 21784998681, "manifest_bytes": 4512592, "saving_pct": 33.88, "restore_latest_ms": 3926.5, "restore_hist_ms": 2568.2, "elapsed_s": 408.1, "byte_verified": "PASS"}
+{"trace": "lora_s17", "algo": "B1_fullcopy", "versions": 20, "logical_bytes": 13184534800, "physical_bytes": 13186898452, "segment_bytes": 13184934320, "manifest_bytes": 1964132, "saving_pct": -0.02, "restore_latest_ms": 512.7, "restore_hist_ms": 472.7, "elapsed_s": 221.7, "byte_verified": "PASS"}
+{"trace": "lora_s17", "algo": "B2_fullcopy_zstd", "versions": 20, "logical_bytes": 13184534800, "physical_bytes": 12240733388, "segment_bytes": 12240733388, "manifest_bytes": 0, "saving_pct": 7.16, "restore_latest_ms": 2269.3, "restore_hist_ms": 2106.2, "elapsed_s": 52.7, "byte_verified": "PASS"}
+{"trace": "lora_s17", "algo": "B3_dedup", "versions": 20, "logical_bytes": 13184534800, "physical_bytes": 641331144, "segment_bytes": 639367012, "manifest_bytes": 1964132, "saving_pct": 95.14, "restore_latest_ms": 519.7, "restore_hist_ms": 536.3, "elapsed_s": 22.1, "byte_verified": "PASS"}
+{"trace": "lora_s17", "algo": "B4_xor_zstd", "versions": 20, "logical_bytes": 13184534800, "physical_bytes": 625643062, "segment_bytes": 623678930, "manifest_bytes": 1964132, "saving_pct": 95.25, "restore_latest_ms": 502.6, "restore_hist_ms": 475.8, "elapsed_s": 19.9, "byte_verified": "PASS"}
+{"trace": "lora_s17", "algo": "B5_adaptive", "versions": 20, "logical_bytes": 13184534800, "physical_bytes": 625642851, "segment_bytes": 623678719, "manifest_bytes": 1964132, "saving_pct": 95.25, "restore_latest_ms": 616.4, "restore_hist_ms": 511.5, "elapsed_s": 21.5, "byte_verified": "PASS"}
+{"trace": "lora_s17", "algo": "B6_shuffle_zstd", "versions": 20, "logical_bytes": 13184534800, "physical_bytes": 618151817, "segment_bytes": 616187685, "manifest_bytes": 1964132, "saving_pct": 95.31, "restore_latest_ms": 517.6, "restore_hist_ms": 517.4, "elapsed_s": 22.5, "byte_verified": "PASS"}
+Traceback (most recent call last):
+  File "/data5/ddong/TensorDelta/benchmarks/exp12_run.py", line 393, in <module>
+    main()
+    ~~~~^^
+  File "/data5/ddong/TensorDelta/benchmarks/exp12_run.py", line 389, in main
+    {"space": cmd_space, "speed": cmd_speed, "modes": cmd_modes}[args.cmd](args)
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^
+  File "/data5/ddong/TensorDelta/benchmarks/exp12_run.py", line 253, in cmd_space
+    res = lora_base_once(OUT / "raw" / f"{trace_name}_base_once", states)
+  File "/data5/ddong/TensorDelta/benchmarks/exp12_run.py", line 192, in lora_base_once
+    restore_latest = verify_restore(store, f"step{len(states)-1:02d}",
+                                    states[-1])
+  File "/data5/ddong/TensorDelta/benchmarks/exp12_run.py", line 101, in verify_restore
+    raise AssertionError(f"key mismatch restoring {name_or_id}")
+AssertionError: key mismatch restoring step19

@@ -79,10 +79,17 @@ def gen_trace(mode: str, seed: int, updates: int, every: int, device):
             group["lr"] = lr
         idxs = perm[pos:pos + 16]          # global batch: 16 x 256 tokens
         pos += 16
-        blk = torch.from_numpy(train_blocks[idxs]).to(device).long()
-        with torch.autocast("cuda", dtype=torch.bfloat16):
-            out_ = model(input_ids=blk, labels=blk)
-        out_.loss.backward()
+        # micro-batch 8 x 2 accumulation: halves the fp32 logits spike
+        # (16 x 256 x 50257 x 4B ~ 822 MiB) on shared GPUs
+        tot_loss = 0.0
+        for mb in range(2):
+            chunk = idxs[mb * 8:(mb + 1) * 8]
+            blk = torch.from_numpy(train_blocks[chunk]).to(device).long()
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                out_ = model(input_ids=blk, labels=blk)
+            (out_.loss / 2).backward()
+            tot_loss += out_.loss.item() / 2
+        out_loss_val = tot_loss
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
         opt.zero_grad(set_to_none=True)
@@ -91,7 +98,7 @@ def gen_trace(mode: str, seed: int, updates: int, every: int, device):
             p = out / f"step{(step0 + 1) // every:02d}.pt"
             torch.save({k: torch.from_numpy(v) for k, v in st.items()}, p)
             files[p.name] = hashlib.sha256(p.read_bytes()).hexdigest()
-            print(f"  step {step0+1}/{updates} loss={out_.loss.item():.4f} "
+            print(f"  step {step0+1}/{updates} loss={out_loss_val:.4f} "
                   f"-> {p.name} ({time.time()-t0:.0f}s)")
     meta = {
         "mode": mode, "seed": seed, "updates": updates, "every": every,

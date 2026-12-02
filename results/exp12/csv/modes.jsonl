@@ -1,0 +1,15 @@
+{"pattern": "static", "algo": "B3_dedup", "versions": 6, "logical_bytes": 9886006872, "physical_bytes": 1491527958, "saving_pct": 84.91, "encode_wall_mean_ms": 0.0, "restore_latest_ms": 19509.0}
+{"pattern": "static", "algo": "B5_adaptive", "versions": 6, "logical_bytes": 9886006872, "physical_bytes": 1491527958, "saving_pct": 84.91, "encode_wall_mean_ms": 0.0, "restore_latest_ms": 65118.7}
+{"pattern": "static", "algo": "B6_shuffle_zstd", "versions": 6, "logical_bytes": 9886006872, "physical_bytes": 1491527958, "saving_pct": 84.91, "encode_wall_mean_ms": 0.0, "restore_latest_ms": 83448.4}
+{"pattern": "sparse1", "algo": "B3_dedup", "versions": 6, "logical_bytes": 9886006872, "physical_bytes": 9884194654, "saving_pct": 0.02, "encode_wall_mean_ms": 0.0, "restore_latest_ms": 59200.6}
+{"pattern": "sparse1", "algo": "B5_adaptive", "versions": 6, "logical_bytes": 9886006872, "physical_bytes": 1907650853, "saving_pct": 80.7, "encode_wall_mean_ms": 703.4, "restore_latest_ms": 1442.0}
+{"pattern": "sparse1", "algo": "B6_shuffle_zstd", "versions": 6, "logical_bytes": 9886006872, "physical_bytes": 2081395528, "saving_pct": 78.95, "encode_wall_mean_ms": 1885.9, "restore_latest_ms": 2368.7}
+{"pattern": "lowdrift", "algo": "B3_dedup", "versions": 6, "logical_bytes": 9886006872, "physical_bytes": 9884194654, "saving_pct": 0.02, "encode_wall_mean_ms": 0.0, "restore_latest_ms": 1175.3}
+{"pattern": "lowdrift", "algo": "B5_adaptive", "versions": 6, "logical_bytes": 9886006872, "physical_bytes": 6981467271, "saving_pct": 29.38, "encode_wall_mean_ms": 2990.6, "restore_latest_ms": 2778.4}
+{"pattern": "lowdrift", "algo": "B6_shuffle_zstd", "versions": 6, "logical_bytes": 9886006872, "physical_bytes": 6154986897, "saving_pct": 37.74, "encode_wall_mean_ms": 3438.7, "restore_latest_ms": 2500.0}
+{"pattern": "dense", "algo": "B3_dedup", "versions": 6, "logical_bytes": 9886006872, "physical_bytes": 9884194654, "saving_pct": 0.02, "encode_wall_mean_ms": 0.0, "restore_latest_ms": 1074.6}
+{"pattern": "dense", "algo": "B5_adaptive", "versions": 6, "logical_bytes": 9886006872, "physical_bytes": 9296680804, "saving_pct": 5.96, "encode_wall_mean_ms": 2065.6, "restore_latest_ms": 4939.7}
+{"pattern": "dense", "algo": "B6_shuffle_zstd", "versions": 6, "logical_bytes": 9886006872, "physical_bytes": 8704736851, "saving_pct": 11.95, "encode_wall_mean_ms": 2747.9, "restore_latest_ms": 2668.4}
+{"pattern": "random", "algo": "B3_dedup", "versions": 6, "logical_bytes": 9886006872, "physical_bytes": 9884194654, "saving_pct": 0.02, "encode_wall_mean_ms": 0.0, "restore_latest_ms": 1560.8}
+{"pattern": "random", "algo": "B5_adaptive", "versions": 6, "logical_bytes": 9886006872, "physical_bytes": 9378115862, "saving_pct": 5.14, "encode_wall_mean_ms": 1918.5, "restore_latest_ms": 2990.7}
+{"pattern": "random", "algo": "B6_shuffle_zstd", "versions": 6, "logical_bytes": 9886006872, "physical_bytes": 8790058501, "saving_pct": 11.09, "encode_wall_mean_ms": 2733.9, "restore_latest_ms": 2127.9}
