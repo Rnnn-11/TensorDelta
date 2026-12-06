@@ -220,10 +220,9 @@ compaction，future work）。
 | 无收益候选跳过 / 预测门控 | encode_delta 微基准 13.7 → 10.9 ms（-21%） |
 | xor+wordvarint 第 5 候选 | 真实 SGD 数据上 zstd 仍占优（诚实记录） |
 
-## 实验 10：真实 LLM 训练 Checkpoint 基准（RTX 4090，110M BF16 Transformer + AdamW）
+## 实验 10：真实 LLM 训练 Checkpoint 基准（RTX 4090，134.32M 参数 BF16 Transformer + AdamW）
 
-`benchmarks/bench_llm_4090.py`：GPT-2 Small 规模 Decoder（32K 词表/12 层/768 维，
-BF16），6 个 checkpoint（每 5 步真实训练），7 基线对比，**每个模式的末次
+`benchmarks/bench_llm_4090.py`：GPT-2 Small 规模 Decoder（32K 词表/12 层/768 维，含非绑定 LM Head，实测参数量 **134.32M**，BF16），6 个 checkpoint（每 5 步真实训练），7 基线对比，**每个模式的末次
 checkpoint 均通过逐张量 `torch.equal` 校验**（全版本逐字节校验由 C++
 实验套件覆盖，见实验 1–7/9）。
 原始数据 `results/exp_llm_4090.csv`。复现：
@@ -302,11 +301,10 @@ restart_checks_rank*.jsonl、checkpoint_events.jsonl）。
 
 | 模式 | TD 读取 | 分发 8 卡 | 首个 update | 恢复点校验 | 续训 |
 |---|---:|---:|---:|---|---|
-| 全参 | 1.75 s | 107.6 s* | 2.55 s | **逐位精确**（模型/优化器矩逐参数断言/RNG/sampler/next_seqs + digest） | **loss 9–12 步逐位一致**（max Δ=0）；最终状态 ≤1 ULP（NCCL allreduce 顺序，见下） |
+| 全参 | 1.75 s | 107.6 s* | 2.55 s | **逐位精确**（模型/优化器矩逐参数断言/RNG/sampler/next_seqs + digest） | **loss 9–12 步逐位一致**（max Δ=0）；最终状态数值等价（max \|Δ\|=1.49e-08，真 ULP 最大 8192，NCCL 顺序，见下） |
 | LoRA | 0.59 s | 2.1 s | 1.42 s | **逐位精确** | **loss 逐位一致；最终状态逐位 + digest 一致：STRICT bitwise PASS** |
 
-\* 分发为 gloo 逐张量同步广播的脚手架开销（可改 NCCL GPU 广播优化），
-非 TensorDelta 耗时。
+\* 上述 107.6 s 为 v2 的 gloo 逐张量同步广播脚手架开销（非 TensorDelta 耗时）；v3 已在 `bench_gpt2_small_ddp.py` 中升级为单次元数据广播 + NCCL GPU 广播。
 
 **续训等价结论（三轮迭代后达成）**：初轮观察到 0.27–0.33 的 loss 漂移
 并如实报告；外部评审指出优化器恢复映射缺陷后定位出**两个真实 bug**：
@@ -319,8 +317,9 @@ restart_checks_rank*.jsonl、checkpoint_events.jsonl）。
    train()；确定性双运行差分定位）。
 修复后：**RNG 捕获/恢复本就正确**（修复后 dropout 掩码逐位一致即为
 证据）。最终判定：LoRA **STRICT bitwise PASS**（loss、最终权重、优化
-器状态全部逐位一致）；全参 loss 逐位一致、最终状态在 ≤1 ULP 内
-（110160/411916949 个元素、max |Δ|=1.49e-08，源于 NCCL DDP allreduce
+器状态全部逐位一致）；全参 loss 逐位一致、最终状态数值等价
+（110,160 / 411,916,949 个元素存在极微小浮点差异，max |Δ|=1.49e-08，
+真 ULP 最大值 8192 出现在近零 Adam 二阶矩除法处，源于 NCCL DDP allreduce
 跨进程代的求和顺序差异——BF16 前向完全吸收该噪声，除非使用确定性
 归约内核否则不可消除，如实标注为数值等价而非 bitwise）。
 
@@ -349,5 +348,6 @@ NFS，rename/fsync 语义可靠；锁竞争与重开预检通过）。
 
 - 保存：O(n/块 × 编码)，O(n + 缓存预算) 内存。
 - 恢复：O(Σ 块 × 链深)，O(块) 附加内存。
-- 空间：O(初始 + Σ 实际写入)；孤儿段在打开时回收（段级；块级 compaction
-  为 future work）。
+- 空间：O(初始 + Σ 实际写入)；v2 支持打开时孤儿段 GC，v3 已补齐完整
+  Checkpoint 删除（`delete_checkpoints` / `retain_last`）与崩溃安全块级
+  压缩整理（`compact`，支持断链自动 Rebase 与死段 100% 物理回收）。

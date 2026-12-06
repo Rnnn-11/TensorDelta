@@ -12,8 +12,9 @@ Block 切分、以内容哈希精确去重，并对相邻版本的块做 XOR 差
 
 ```
 相同内容  → Ref    （零字节写入）
-相似内容  → Delta  （自适应选择 xor+zstd / xor+sparse / xor+sparse+zstd）
-全新内容  → Full   （内容寻址块）
+相似内容  → Delta  （自适应选择 xor+zstd / xor+sparse / xor+sparse+zstd / xor+wordvarint / xor+shuffle+zstd）
+全新内容  → Full   （内容寻址块；v3 支持零格式破坏的无损 Full/Rebase 块压缩 compress_full）
+生命周期  → Delete / Retain / Compact（崩溃安全块级压缩整理 + 断链自动 Rebase + 物理段回收）
 ```
 
 配合面向训练的异步持久化：训练线程只做一次 memcpy，后台完成
@@ -35,10 +36,10 @@ Block 切分、以内容哈希精确去重，并对相邻版本的块做 XOR 差
 | 增量链深 1→10 | 恢复延迟 28.5→42.7 ms（单线程恢复实测；量化了空间/恢复权衡） |
 | 并行编码（3 GiB 负载，4/8/16 线程） | 保存墙钟 -24%~-42%；加速天花板 ~1.7×（串行 fsync 为天花板，详见 docs/parallel_encoding_benchmark.md）；峰值 RSS 10–13 GiB |
 | 元数据开销 | 10 版本 manifest.bin 107 KB（≈85 B/块），内存索引 ~0.2 MB |
-| 真实 LLM（4090，110M BF16+AdamW，全参微调） | **53.9%**（torch.save+zstd 为 67.4%），保存/恢复同时更快；**三维度全面占优** |
+| 真实 LLM（4090，134.32M 参数 BF16+AdamW，全参微调） | **53.9%**（torch.save+zstd 为 67.4%），保存/恢复同时更快；**三维度全面占优** |
 | 真实 LLM（LoRA 微调） | **v2 同步 17.7%** 空间（zstd 的 1/4.3），平均保存 2467→474 ms（**5.2×**）；仅去重模式 18.2% / 296 ms（8.3×）——冻结主干负载的最佳场景 |
-| 8 卡 DDP 真实训练（GPT-2 124M + AdamW，3 checkpoint） | 全参 **74.8%**；LoRA **26.2%**（底座一次 474 MiB + adapter 增量 3 版共 19.2 MiB）且后续版保存 **6.6×** 提速；真实 8 卡重启：恢复点逐位精确，**LoRA 达成 STRICT bitwise 续训等价**，全参 loss 逐位一致（最终状态 ≤1 ULP，NCCL 顺序），见实验 11 |
-| 崩溃一致性 | rename 前 / rename 后 fsync 前 / 反复崩溃 ×3 注入测试通过；孤儿段打开时自动回收。进程崩溃 ≠ 断电（诚实边界） |
+| 8 卡 DDP 真实训练（GPT-2 124M + AdamW，3 checkpoint） | 全参 **74.8%**；LoRA **26.2%**（底座一次 474 MiB + adapter 增量 3 版共 19.2 MiB）且后续版保存 **6.6×** 提速；真实 8 卡重启：恢复点逐位精确，**LoRA 达成 STRICT bitwise 续训等价**，全参 loss 逐位一致（最终状态最大绝对误差 1.49e-08、真 ULP 最大 8192，源于 NCCL allreduce 归约顺序），见实验 11 |
+| 崩溃一致性 | rename 前 / rename 后 fsync 前 / 反复崩溃 ×3 / **v3 Compaction 中途崩溃（P1/P2）**注入测试通过；孤儿段与死段自动回收。进程崩溃 ≠ 断电（诚实边界） |
 
 ## 架构（分层）
 
@@ -68,20 +69,24 @@ Python/PyTorch SDK (ctypes)  →  C++ 核心引擎（分块/哈希/去重/自适
 ## 测试 / 演示 / 实验
 
 ```bash
-# C++ 单元测试（13 套，13,914 项断言）
+# C++ 单元测试（15 套，支持任意 Linux 环境，默认自动回退 /tmp/tensordelta_tests）
 for t in td_test_hash td_test_block td_test_manifest td_test_storage \
          td_test_engine td_test_codec td_test_delta td_test_delta_engine \
          td_test_async td_test_crash_inject td_test_thread_consistency \
-         td_test_longrun_memory td_test_eintr; \
+         td_test_longrun_memory td_test_eintr td_test_full_compress \
+         td_test_compaction; \
 do ./build/$t; done
 
-# 演示
-./build/demo_mvp /data5/ddong/TensorDelta/data/td_demo1     # 块级去重
-./build/demo_delta /data5/ddong/TensorDelta/data/td_demo2   # 自适应差分
+# v3 生命周期回收 + Full 块压缩 + 热路径优化微基准
+./build/bench_compaction
+
+# 演示（无参数自动选择可用目录）
+./build/demo_mvp     # 块级去重
+./build/demo_delta   # 自适应差分
 python3 -I python/examples/pytorch_demo.py                  # 真实 PyTorch 训练保存/恢复
 
 # Python 测试
-python3 -I tests/test_basic.py && python3 -I tests/test_integrity.py
+python3 -I tests/test_basic.py && python3 -I tests/test_integrity.py && python3 -I tests/test_v3_features.py
 
 # 性能实验（可复现；写入 results/）
 bash scripts/run_experiments.sh

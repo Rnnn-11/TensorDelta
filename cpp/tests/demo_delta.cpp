@@ -10,6 +10,7 @@
 #include <iostream>
 #include <random>
 #include <string>
+#include <sys/stat.h>
 #include <vector>
 
 using namespace td;
@@ -53,7 +54,11 @@ std::string strategy_counts_str(const SaveResult& r) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string root = argc > 1 ? argv[1] : "/data5/ddong/TensorDelta/data/td_demo_delta";
+  struct stat st;
+  std::string default_root = (::stat("/data5/ddong/TensorDelta/data", &st) == 0 && S_ISDIR(st.st_mode))
+                                 ? "/data5/ddong/TensorDelta/data/td_demo_delta"
+                                 : "/tmp/td_demo_delta";
+  std::string root = argc > 1 ? argv[1] : default_root;
   const uint64_t block_size = 256 * 1024;
 
   std::cout << "=== TensorDelta Phase 2 delta demo ===\n";

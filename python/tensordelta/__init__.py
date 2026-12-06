@@ -7,6 +7,18 @@ Usage:
     store.load_checkpoint(model, "step_100")   # restores in-place
 """
 
+from .dcp_adapter import (
+    DistributedRankStore,
+    TensorDeltaStorageReader,
+    TensorDeltaStorageWriter,
+)
 from .sdk import Store, TensorDeltaError, __version__
 
-__all__ = ["Store", "TensorDeltaError", "__version__"]
+__all__ = [
+    "Store",
+    "TensorDeltaError",
+    "DistributedRankStore",
+    "TensorDeltaStorageWriter",
+    "TensorDeltaStorageReader",
+    "__version__",
+]

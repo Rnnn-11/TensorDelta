@@ -18,7 +18,8 @@ F.mkdir(parents=True, exist_ok=True)
 ALGO_LABEL = {
     "B1_fullcopy": "B1 FullCopy", "B2_fullcopy_zstd": "B2 FC+Zstd",
     "B3_dedup": "B3 Dedup", "B4_xor_zstd": "B4 XOR+Zstd",
-    "B5_adaptive": "B5 Adaptive", "B6_shuffle_zstd": "B6 Shuffle+Zstd",
+    "B5_adaptive": "B5 Adaptive(no-shuf)", "B6_shuffle_zstd": "B6 Shuffle+Zstd",
+    "B7_adaptive_v2": "B7 Adaptive v2", "B8_v3_full_compress": "B8 v3 FullComp",
     "LORA_BASE_ONCE": "BaseOnce+Adapter",
 }
 
@@ -39,9 +40,15 @@ def fig_space():
             continue
         agg.setdefault((fam, r["algo"]), []).append(r["saving_pct"])
     fams = ["Full FT", "LoRA"]
-    algos = ["B1_fullcopy", "B2_fullcopy_zstd", "B3_dedup", "B4_xor_zstd",
-             "B5_adaptive", "B6_shuffle_zstd", "LORA_BASE_ONCE"]
-    fig, ax = plt.subplots(figsize=(9, 5))
+    candidate_algos = [
+        "B1_fullcopy", "B2_fullcopy_zstd", "B3_dedup", "B4_xor_zstd",
+        "B5_adaptive", "B6_shuffle_zstd", "B7_adaptive_v2",
+        "B8_v3_full_compress", "LORA_BASE_ONCE",
+    ]
+    algos = [a for a in candidate_algos if any((fam, a) in agg for fam in fams)]
+    n_full_seeds = len({r["trace"] for r in rows if r["trace"].startswith("full")})
+    n_lora_seeds = len({r["trace"] for r in rows if r["trace"].startswith("lora")})
+    fig, ax = plt.subplots(figsize=(10, 5))
     w = 0.35
     xs = np.arange(len(algos))
     colors = {"Full FT": "#4292c6", "LoRA": "#fdae6b"}
@@ -57,8 +64,8 @@ def fig_space():
     ax.set_xticklabels([ALGO_LABEL.get(a, a) for a in algos], rotation=25,
                        ha="right", fontsize=8)
     ax.set_ylabel("storage saving vs logical (%)")
-    ax.set_title("Exp12-A Space: B1-B6 + base-once (mean±std across seeds;\n"
-                 "Full n=2 seeds, LoRA n=3 seeds, 20 versions each)")
+    ax.set_title(f"Exp12-A Space: B1-B8 + base-once (mean±std across seeds;\n"
+                 f"Full n={n_full_seeds} seeds, LoRA n={n_lora_seeds} seeds, 20 versions each)")
     ax.legend()
     ax.grid(axis="y", alpha=0.3)
     fig.tight_layout()
@@ -78,9 +85,17 @@ def fig_latency():
     algos = [a for a in ALGO_LABEL if a in speed and a != "LORA_BASE_ONCE"]
     fig, axes = plt.subplots(1, 2, figsize=(11, 4.5))
     xs = np.arange(len(algos))
-    # save: later-version mean
+    # save: later-version mean (use true per-version save_wall_ms when timings file exists)
     lora_save = [speed[a]["later_save_mean_ms_p50"] / 1000 for a in algos]
-    full_save = [full[a]["elapsed_s"] / 20 for a in algos]  # per-version avg
+    full_save = []
+    for a in algos:
+        tf = R / "raw" / f"timings_full_s17_{a}.jsonl"
+        if tf.exists():
+            trows = [json.loads(l) for l in open(tf)]
+            later = [r["save_wall_ms"] for r in trows if r.get("version", 0) >= 1]
+            full_save.append(np.mean(later) / 1000 if later else full[a]["elapsed_s"] / 20)
+        else:
+            full_save.append(full[a]["elapsed_s"] / 20)
     axes[0].bar(xs - 0.2, full_save, 0.4, label="Full FT (1 pass)", color="#4292c6")
     axes[1].bar(xs - 0.2, [full[a]["restore_latest_ms"] / 1000 for a in algos],
                 0.4, label="Full FT (1 pass)", color="#4292c6")

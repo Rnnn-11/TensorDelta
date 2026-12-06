@@ -13,6 +13,18 @@ namespace {
 double ms_since(std::chrono::steady_clock::time_point t0) {
   return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
+
+void xor_into(uint8_t* dst, const uint8_t* A, const uint8_t* B, size_t n) {
+  size_t i = 0;
+  for (; i + 8 <= n; i += 8) {
+    uint64_t x, y;
+    std::memcpy(&x, A + i, 8);
+    std::memcpy(&y, B + i, 8);
+    x ^= y;
+    std::memcpy(dst + i, &x, 8);
+  }
+  for (; i < n; ++i) dst[i] = A[i] ^ B[i];
+}
 }  // namespace
 
 const char* delta_strategy_name(DeltaStrategy s) {
@@ -29,8 +41,64 @@ const char* delta_strategy_name(DeltaStrategy s) {
 
 std::vector<uint8_t> xor_buffers(const uint8_t* A, const uint8_t* B, size_t n) {
   std::vector<uint8_t> d(n);
-  for (size_t i = 0; i < n; ++i) d[i] = A[i] ^ B[i];
+  xor_into(d.data(), A, B, n);
   return d;
+}
+
+DeltaDecision encode_delta_forced(DeltaStrategy forced, const uint8_t* A,
+                                  const uint8_t* B, size_t n,
+                                  const DeltaParams& p) {
+  if (n == 0) throw std::invalid_argument("encode_delta_forced: empty block");
+  auto t0 = std::chrono::steady_clock::now();
+  DeltaDecision dec;
+  dec.strategy = forced;
+
+  if (forced == DeltaStrategy::kFull) {
+    dec.encoded_size = n;
+    dec.encode_ms = ms_since(t0);
+    return dec;
+  }
+
+  if (forced == DeltaStrategy::kSparse && std::memcmp(A, B, n) == 0) {
+    dec.encoded = {0, 0, 0, 0};
+    dec.encoded_size = 4;
+    dec.nonzero_bytes = 0;
+    dec.encode_ms = ms_since(t0);
+    return dec;
+  }
+
+  std::vector<uint8_t> delta_raw(n);
+  xor_into(delta_raw.data(), A, B, n);
+
+  switch (forced) {
+    case DeltaStrategy::kZstd:
+      dec.encoded = zstd_compress(delta_raw.data(), n, p.zstd_level);
+      break;
+    case DeltaStrategy::kSparse:
+      dec.encoded = sparse_encode(delta_raw.data(), n, {p.sparse_gap});
+      break;
+    case DeltaStrategy::kWordVarint:
+      dec.encoded = wordvarint_encode(delta_raw.data(), n);
+      break;
+    case DeltaStrategy::kSparseZstd: {
+      auto sp = sparse_encode(delta_raw.data(), n, {p.sparse_gap});
+      dec.encoded = zstd_compress(sp.data(), sp.size(), p.zstd_level);
+      break;
+    }
+    case DeltaStrategy::kShuffleZstd: {
+      auto sh = byte_shuffle(delta_raw.data(), n, p.elem_size);
+      dec.encoded = zstd_compress(sh.data(), sh.size(), p.zstd_level);
+      break;
+    }
+    case DeltaStrategy::kFull:
+    default:
+      dec.strategy = DeltaStrategy::kFull;
+      dec.encoded.clear();
+      break;
+  }
+  dec.encoded_size = dec.strategy == DeltaStrategy::kFull ? n : dec.encoded.size();
+  dec.encode_ms = ms_since(t0);
+  return dec;
 }
 
 DeltaDecision encode_delta(const uint8_t* A, const uint8_t* B, size_t n,
@@ -54,18 +122,7 @@ DeltaDecision encode_delta(const uint8_t* A, const uint8_t* B, size_t n,
   // the content store), so it competes via size = n below. XOR is word-wise
   // (8 bytes per op) — byte semantics unchanged.
   std::vector<uint8_t> delta_raw(n);
-  {
-    size_t i = 0;
-    for (; i + 8 <= n; i += 8) {
-      uint64_t x;
-      std::memcpy(&x, A + i, 8);
-      uint64_t y;
-      std::memcpy(&y, B + i, 8);
-      x ^= y;
-      std::memcpy(delta_raw.data() + i, &x, 8);
-    }
-    for (; i < n; ++i) delta_raw[i] = A[i] ^ B[i];
-  }
+  xor_into(delta_raw.data(), A, B, n);
   dec.nonzero_bytes = count_nonzero(delta_raw.data(), n);
 
   // --- sample-based candidate gating (predict mode) ---

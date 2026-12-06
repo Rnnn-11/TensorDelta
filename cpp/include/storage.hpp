@@ -84,6 +84,13 @@ class BlockStore {
 
   uint32_t segment_count() const;
 
+  // Atomically replace the in-memory index (used after crash-safe compaction
+  // commits a new manifest pointing solely at fresh compacted segments).
+  void replace_index(std::unordered_map<BlockId, BlockLocation, BlockIdHasher> next_index);
+
+  // Total physical bytes of all seg_*.tds files currently in this store directory.
+  uint64_t total_segment_bytes() const;
+
   // Orphan GC: delete segment FILES that contain no manifest-referenced
   // entry, and purge unreferenced entries from the in-memory index.
   // `referenced` holds (segment_id, payload_offset) pairs collected from the

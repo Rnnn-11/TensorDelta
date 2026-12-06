@@ -20,6 +20,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace td {
@@ -47,12 +48,15 @@ struct EngineParams {
   bool verify_dedup_bytes = true; // true = read-back byte compare on hash hit;
                                   // false = trust 128-bit XXH3 hash (zero dedup read I/O)
   int restore_threads = 0;        // 0 = follow encode_threads; >=1 explicit restore threads
+  bool compress_full = false;     // v3: lossless compression for Full/Rebase blocks
+                                  // (byte-shuffle + zstd for floats, zstd otherwise)
 };
 
 struct DeltaSaveStats {
   uint64_t blocks_delta = 0;        // stored as encoded deltas
   uint64_t delta_bytes_written = 0; // encoded delta payload bytes
   uint64_t blocks_full_new = 0;     // non-dedup blocks stored as Full
+  uint64_t blocks_full_compressed = 0;  // Full blocks stored compressed (v3)
   double encode_ms = 0.0;           // total time in delta decisions
   uint32_t max_chain_depth = 0;
   uint64_t strategy_counts[kNumDeltaStrategies] = {0, 0, 0, 0, 0, 0};  // indexed by DeltaStrategy
@@ -78,6 +82,20 @@ struct SaveResult {
   DeltaSaveStats delta;
 };
 
+struct CompactResult {
+  uint64_t checkpoints_before = 0;
+  uint64_t checkpoints_after = 0;
+  uint64_t checkpoints_deleted = 0;
+  uint64_t blocks_rebased = 0;       // kDelta blocks materialized & rebased to Full/Ref
+  uint64_t blocks_copied_full = 0;   // unique live Full blocks written to compacted blocks/
+  uint64_t blocks_dedup_ref = 0;     // live blocks deduplicated as Ref in compacted store
+  uint64_t blocks_copied_delta = 0;  // live Delta payloads copied verbatim to compacted deltas/
+  uint64_t bytes_before = 0;         // physical segment bytes (blocks/ + deltas/) before GC
+  uint64_t bytes_after = 0;          // physical segment bytes (blocks/ + deltas/) after GC
+  uint64_t bytes_reclaimed = 0;      // bytes_before > bytes_after ? bytes_before - bytes_after : 0
+  double elapsed_ms = 0.0;
+};
+
 class Engine {
  public:
   // Opens (or creates) a store at `root`. All params except block_size apply
@@ -98,6 +116,18 @@ class Engine {
   // Restore a checkpoint by id. Every block is verified against its content
   // hash after reconstruction; throws on any mismatch.
   std::vector<TensorBuffer> restore(uint64_t checkpoint_id) const;
+
+  // Delete the specified checkpoint IDs and run crash-safe block-level
+  // compaction to rebase broken delta chains and reclaim dead segments.
+  CompactResult delete_checkpoints(const std::vector<uint64_t>& checkpoint_ids);
+
+  // Retain only the latest `keep_count` checkpoints, deleting all older ones
+  // and running crash-safe block-level compaction to reclaim disk space.
+  CompactResult retain_last(size_t keep_count);
+
+  // Compact all retained checkpoints into freshly deduplicated segments and
+  // reclaim any dead/unreferenced segments without deleting checkpoints.
+  CompactResult compact();
 
   uint64_t block_size() const { return params_.block_size; }
   const std::string& root() const { return root_; }
@@ -134,6 +164,26 @@ class Engine {
   };
   mutable std::unordered_map<BaseKey, BaseEntry, BaseKeyHash> base_cache_;
   mutable uint64_t base_cache_bytes_ = 0;
+
+  // Canonical committed Full block metadata indexed by raw content_id.
+  // Tracks both raw (v2) and compressed (v3) Full blocks, including the
+  // originating elem_size so cross-dtype Ref blocks unshuffle identically.
+  struct ContentMeta {
+    BlockLocation loc;
+    uint8_t full_strategy = BlockEntry::kFullRaw;
+    uint8_t elem_size = 1;
+    BlockId payload_id;  // stored payload hash (== content_id if kFullRaw)
+    uint64_t raw_size = 0;
+  };
+  std::unordered_map<BlockId, ContentMeta, BlockIdHasher> content_meta_;
+
+  void rebuild_content_meta_locked();
+  void decode_full_content(const ContentMeta& cm, const BlockId& expected_content_id,
+                           std::vector<uint8_t>& out) const;
+  bool probe_content(const BlockId& content_id, const uint8_t* payload,
+                     uint64_t size, bool verify_bytes) const;
+  CompactResult compact_with_drop_set_locked(const std::unordered_set<uint64_t>& drop_ids,
+                                             bool force_rewrite);
 
   struct StoreLock;
   std::string root_;

@@ -37,6 +37,7 @@ typedef struct {
   int force_strategy;       // -1 = adaptive (default); else a DeltaStrategy
                             // value (1=xor+zstd, 2=xor+sparse, 3=xor+sparse
                             // +zstd, 4=xor+wordvarint, 5=xor+shuffle+zstd)
+  int compress_full;        // 1 = lossless compression for Full/Rebase blocks (v3)
 } td_engine_config;
 
 // enable_delta: 0 = dedup-only, 1 = adaptive deltas.
@@ -101,6 +102,26 @@ int td_restore_by_name(td_handle h, const char* name, const char* tensors_meta,
 
 // Returns one checkpoint per line: id \t name \t created_sec \t n_tensors.
 char* td_list_checkpoints(td_handle h);
+
+// Checkpoint lifecycle management & crash-safe block-level compaction (v3).
+typedef struct {
+  uint64_t checkpoints_before;
+  uint64_t checkpoints_after;
+  uint64_t checkpoints_deleted;
+  uint64_t blocks_rebased;
+  uint64_t blocks_copied_full;
+  uint64_t blocks_dedup_ref;
+  uint64_t blocks_copied_delta;
+  uint64_t bytes_before;
+  uint64_t bytes_after;
+  uint64_t bytes_reclaimed;
+  double elapsed_ms;
+} td_compact_stats;
+
+int td_delete_checkpoints(td_handle h, const uint64_t* ids, uint64_t count,
+                          td_compact_stats* stats_out);
+int td_retain_last(td_handle h, uint64_t keep_count, td_compact_stats* stats_out);
+int td_compact(td_handle h, td_compact_stats* stats_out);
 
 const char* td_last_error();
 void td_free_str(char* s);

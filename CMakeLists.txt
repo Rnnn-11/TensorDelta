@@ -88,6 +88,12 @@ target_link_libraries(td_test_longrun_memory PRIVATE tensordelta_core)
 add_executable(td_test_eintr cpp/tests/test_eintr.cpp)
 target_link_libraries(td_test_eintr PRIVATE tensordelta_core)
 
+add_executable(td_test_full_compress cpp/tests/test_full_compress.cpp)
+target_link_libraries(td_test_full_compress PRIVATE tensordelta_core)
+
+add_executable(td_test_compaction cpp/tests/test_compaction.cpp)
+target_link_libraries(td_test_compaction PRIVATE tensordelta_core)
+
 # --- Demo ---
 add_executable(demo_mvp cpp/tests/demo_mvp.cpp)
 target_link_libraries(demo_mvp PRIVATE tensordelta_core)
@@ -107,3 +113,6 @@ target_link_libraries(bench_async PRIVATE tensordelta_core)
 
 add_executable(bench_workload benchmarks/bench_workload.cpp)
 target_link_libraries(bench_workload PRIVATE tensordelta_core)
+
+add_executable(bench_compaction benchmarks/bench_compaction.cpp)
+target_link_libraries(bench_compaction PRIVATE tensordelta_core)

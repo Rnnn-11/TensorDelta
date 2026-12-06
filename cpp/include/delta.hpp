@@ -62,6 +62,12 @@ struct DeltaDecision {
 DeltaDecision encode_delta(const uint8_t* A, const uint8_t* B, size_t n,
                            const DeltaParams& p);
 
+// Encode using a single explicitly forced strategy without evaluating the other
+// adaptive candidates (experiment/ablation fast-path).
+DeltaDecision encode_delta_forced(DeltaStrategy forced, const uint8_t* A,
+                                  const uint8_t* B, size_t n,
+                                  const DeltaParams& p);
+
 // Inverse of encode_delta: produce B's raw bytes from base A and payload.
 // `elem_size` is required for kShuffleZstd (ignored by other strategies).
 // Throws std::runtime_error on any inconsistency.

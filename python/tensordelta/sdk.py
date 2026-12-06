@@ -25,7 +25,7 @@ from ._native import (
 
 _open_engines = []
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 
 class Store:
@@ -45,6 +45,7 @@ class Store:
         restore_threads=0,
         base_cache_bytes=1 << 30,
         force_strategy=-1,
+        compress_full=False,
         async_queue_depth=2,
     ):
         lib = load_library()
@@ -65,6 +66,7 @@ class Store:
             restore_threads=int(restore_threads),
             base_cache_bytes=int(base_cache_bytes),
             force_strategy=int(force_strategy),
+            compress_full=1 if compress_full else 0,
         )
         self._handle = lib.td_engine_open_ex(self.root.encode(), ctypes.byref(cfg))
         if not self._handle:
@@ -283,6 +285,43 @@ class Store:
                             bufs if metas else None, nbytes if metas else None)
         check_call(lib, rc, "td_restore")
         return {m["name"]: a for m, a in zip(metas, arrays)}
+
+    # ---------- lifecycle / compaction ----------
+    def delete_checkpoints(self, checkpoints):
+        """Delete one or more checkpoints (int id or str name) and compact.
+
+        Returns compaction stats dict (checkpoints_deleted, blocks_rebased,
+        bytes_before, bytes_after, bytes_reclaimed, elapsed_ms, ...).
+        """
+        from ._native import TdCompactStats
+        if isinstance(checkpoints, (int, str)):
+            checkpoints = [checkpoints]
+        cids = [self._resolve_checkpoint_id(c) for c in checkpoints]
+        arr = (ctypes_uint64 * len(cids))(*cids) if cids else None
+        st = TdCompactStats()
+        rc = self.lib.td_delete_checkpoints(
+            self._handle, arr, len(cids), ctypes.byref(st)
+        )
+        check_call(self.lib, rc, "td_delete_checkpoints")
+        return {f: getattr(st, f) for f, _ in TdCompactStats._fields_}
+
+    def retain_last(self, keep_count):
+        """Keep only the latest `keep_count` checkpoints and compact dead segments."""
+        from ._native import TdCompactStats
+        st = TdCompactStats()
+        rc = self.lib.td_retain_last(
+            self._handle, int(keep_count), ctypes.byref(st)
+        )
+        check_call(self.lib, rc, "td_retain_last")
+        return {f: getattr(st, f) for f, _ in TdCompactStats._fields_}
+
+    def compact(self):
+        """Compact all retained checkpoints into fresh segments and reclaim space."""
+        from ._native import TdCompactStats
+        st = TdCompactStats()
+        rc = self.lib.td_compact(self._handle, ctypes.byref(st))
+        check_call(self.lib, rc, "td_compact")
+        return {f: getattr(st, f) for f, _ in TdCompactStats._fields_}
 
     # ---------- torch glue ----------
     def load_checkpoint(self, model, checkpoint):
