@@ -53,6 +53,25 @@ std::vector<uint8_t> wordvarint_decode(const uint8_t* enc, size_t enc_n, size_t 
 std::vector<uint8_t> byte_shuffle(const uint8_t* src, size_t n, uint8_t elem_size);
 std::vector<uint8_t> byte_unshuffle(const uint8_t* src, size_t n, uint8_t elem_size);
 
+// --- 1-bit exponent-aligned rotation + byte-plane shuffle (v4, bit-exact) ---
+// Rotates each float element left by 1 bit before byte-plane transposition so
+// all 8 IEEE-754 exponent bits (FP32/BF16) align into one pure byte plane
+// without sign-bit splitting. Inverse rotates right by 1 bit after unshuffle.
+std::vector<uint8_t> byte_shuffle_rotl1(const uint8_t* src, size_t n, uint8_t elem_size);
+std::vector<uint8_t> byte_unshuffle_rotr1(const uint8_t* src, size_t n, uint8_t elem_size);
+
+// --- IEEE-754 order-preserving float subtraction + ZigZag + byte-plane shuffle (v4) ---
+// Maps each float bit pattern bijectively to an order-preserving unsigned integer
+// (preserving -0.0, subnormals, Inf, and all NaN payloads bit-for-bit), computes
+// modular diff ordered(B) - ordered(A), ZigZag-encodes signed small steps to
+// small unsigned integers (eliminating XOR power-of-2 carry avalanches), and
+// scatters directly into byte planes in one fused pass.
+std::vector<uint8_t> ordered_sub_zigzag_shuffle(const uint8_t* A, const uint8_t* B,
+                                                size_t n, uint8_t elem_size);
+std::vector<uint8_t> ordered_sub_zigzag_unshuffle_apply(const uint8_t* A,
+                                                        const uint8_t* shuf_zz,
+                                                        size_t n, uint8_t elem_size);
+
 // Number of nonzero bytes in [src, src+n) — used for decision diagnostics.
 uint64_t count_nonzero(const uint8_t* src, size_t n);
 

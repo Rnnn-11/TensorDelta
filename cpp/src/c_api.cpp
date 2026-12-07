@@ -526,6 +526,6 @@ int td_compact(td_handle h, td_compact_stats* stats_out) {
 
 void td_free_str(char* s) { std::free(s); }
 
-const char* td_version() { return "tensordelta 0.6.0"; }
+const char* td_version() { return "tensordelta 0.7.0"; }
 
 }  // extern "C"

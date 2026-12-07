@@ -12,8 +12,8 @@ Block 切分、以内容哈希精确去重，并对相邻版本的块做 XOR 差
 
 ```
 相同内容  → Ref    （零字节写入）
-相似内容  → Delta  （自适应选择 xor+zstd / xor+sparse / xor+sparse+zstd / xor+wordvarint / xor+shuffle+zstd）
-全新内容  → Full   （内容寻址块；v3 支持零格式破坏的无损 Full/Rebase 块压缩 compress_full）
+相似内容  → Delta  （自适应选择 xor+zstd / xor+sparse / xor+sparse+zstd / xor+wordvarint / xor+shuffle+zstd / v4 sub+shuffle+zstd 保序差分+ZigZag）
+全新内容  → Full   （内容寻址块；v3/v4 支持零格式破坏的指数对齐旋转压缩 compress_full）
 生命周期  → Delete / Retain / Compact（崩溃安全块级压缩整理 + 断链自动 Rebase + 物理段回收）
 ```
 
@@ -69,12 +69,12 @@ Python/PyTorch SDK (ctypes)  →  C++ 核心引擎（分块/哈希/去重/自适
 ## 测试 / 演示 / 实验
 
 ```bash
-# C++ 单元测试（15 套，支持任意 Linux 环境，默认自动回退 /tmp/tensordelta_tests）
+# C++ 单元测试（16 套，支持任意 Linux 环境，默认自动回退 /tmp/tensordelta_tests）
 for t in td_test_hash td_test_block td_test_manifest td_test_storage \
          td_test_engine td_test_codec td_test_delta td_test_delta_engine \
          td_test_async td_test_crash_inject td_test_thread_consistency \
          td_test_longrun_memory td_test_eintr td_test_full_compress \
-         td_test_compaction; \
+         td_test_compaction td_test_ordsub; \
 do ./build/$t; done
 
 # v3 生命周期回收 + Full 块压缩 + 热路径优化微基准

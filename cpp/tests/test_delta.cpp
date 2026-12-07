@@ -136,7 +136,8 @@ static void test_shuffle_beats_plain_zstd_on_floats() {
   p_shuf.enable_shuffle = true;
   DeltaDecision d_shuf = encode_delta(A, B, n, p_shuf);
 
-  CHECK_EQ(d_shuf.strategy, DeltaStrategy::kShuffleZstd);
+  CHECK(d_shuf.strategy == DeltaStrategy::kShuffleZstd ||
+        d_shuf.strategy == DeltaStrategy::kSubShuffleZstd);
   CHECK_LT(d_shuf.encoded_size, d_plain.encoded_size);
   auto B2 = decode_delta(d_shuf.strategy, A, n, d_shuf.encoded.data(), d_shuf.encoded.size(), 4);
   CHECK(std::memcmp(B2.data(), B, n) == 0);

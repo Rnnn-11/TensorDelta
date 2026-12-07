@@ -599,48 +599,71 @@ def cmd_resume(args):
         checks.write(json.dumps({"event": "td_load_ms", "ms": load_ms}) + "\n")
     dist.barrier()
     tdist0 = time.perf_counter()
-    # Fast NCCL GPU broadcast (v3): 1 single metadata RPC + GPU-fabric tensor
-    # broadcasts (replaces the v2 per-tensor gloo TCP loop that took 107.6 s).
+    # Flat-bucket NCCL GPU broadcast (v4): 1 metadata RPC + 64 MiB coalesced
+    # uint8 GPU broadcasts (replaces 500+ per-tensor synchronous round-trips;
+    # completely dtype-agnostic and preserves 0-D scalar shapes like step).
+    BUCKET_BYTES = 64 << 20
     manifest_box = [None]
     if rank == 0:
         meta_list = []
         for k in sorted(payload[0].keys()):
-            # Use np.asarray(..., order="C") instead of np.ascontiguousarray so
-            # 0-D scalar tensors (e.g. AdamW opt::*::step) preserve shape=().
             arr = np.asarray(payload[0][k], order="C")
-            meta_list.append((k, list(arr.shape), str(arr.dtype)))
+            meta_list.append((k, tuple(arr.shape), str(arr.dtype), int(arr.nbytes)))
         manifest_box[0] = meta_list
     dist.broadcast_object_list(manifest_box, src=0, group=cpu_pg)
     meta_list = manifest_box[0]
+
+    buckets = []
+    cur_bucket, cur_sz = [], 0
+    for item in meta_list:
+        nb = item[3]
+        if cur_bucket and cur_sz + nb > BUCKET_BYTES:
+            buckets.append((cur_bucket, cur_sz))
+            cur_bucket, cur_sz = [], 0
+        cur_bucket.append(item)
+        cur_sz += nb
+    if cur_bucket:
+        buckets.append((cur_bucket, cur_sz))
+
     state = {}
-    for k, shape, np_dt_str in meta_list:            # fixed tensor order
-        np_dt = np.dtype(np_dt_str)
-        # NCCL supports int16 natively while older NCCL builds lack uint16;
-        # view uint16 (raw BF16 storage) as int16 during GPU broadcast.
-        if np_dt == np.uint16:
-            if rank == 0:
-                t_cpu = torch.from_numpy(
-                    np.asarray(payload[0][k], order="C").view(np.int16)
-                )
-                gpu_buf = t_cpu.to(device=device, non_blocking=True)
-            else:
-                gpu_buf = torch.empty(shape, dtype=torch.int16, device=device)
+    for b_items, b_bytes in buckets:
+        if b_bytes == 0:
+            for k, shape, dt_str, _ in b_items:
+                state[k] = np.empty(shape, dtype=np.dtype(dt_str))
+            continue
+        if rank == 0:
+            host_u8 = torch.empty(b_bytes, dtype=torch.uint8, pin_memory=True)
+            host_np = host_u8.numpy()
+            off = 0
+            for k, shape, dt_str, nb in b_items:
+                src_c = np.asarray(payload[0][k], order="C")
+                if nb > 0:
+                    # reshape(-1) before .view(uint8) handles 0-D scalars cleanly.
+                    host_np[off:off + nb] = src_c.reshape(-1).view(np.uint8)
+                    off += nb
+                state[k] = src_c.copy()
+            gpu_buf = host_u8.to(device=device, non_blocking=True)
             dist.broadcast(gpu_buf, src=0)
-            state[k] = gpu_buf.cpu().numpy().view(np.uint16).copy()
         else:
-            t_dt = getattr(torch, np_dt_str)
-            if rank == 0:
-                t_cpu = torch.from_numpy(np.asarray(payload[0][k], order="C"))
-                gpu_buf = t_cpu.to(device=device, non_blocking=True)
-            else:
-                gpu_buf = torch.empty(shape, dtype=t_dt, device=device)
+            gpu_buf = torch.empty(b_bytes, dtype=torch.uint8, device=device)
             dist.broadcast(gpu_buf, src=0)
-            state[k] = gpu_buf.cpu().numpy().copy()
+            flat_np = gpu_buf.cpu().numpy()
+            off = 0
+            for k, shape, dt_str, nb in b_items:
+                dt = np.dtype(dt_str)
+                if nb == 0:
+                    state[k] = np.empty(shape, dtype=dt)
+                else:
+                    numel = int(np.prod(shape)) if len(shape) > 0 else 1
+                    arr = np.frombuffer(flat_np, dtype=dt, count=numel, offset=off)
+                    state[k] = arr.reshape(shape).copy()
+                    off += nb
     torch.cuda.synchronize(device)
     dist_ms = (time.perf_counter() - tdist0) * 1000.0
     if rank == 0:
         checks.write(json.dumps({"event": "broadcast_ms", "ms": dist_ms,
-                                 "transport": "nccl_gpu"}) + "\n")
+                                 "transport": "nccl_flat_bucket_64m",
+                                 "n_buckets": len(buckets)}) + "\n")
 
     step = restore_common_state(state, model, opt, device)
     nseq = GLOBAL_BATCH // world

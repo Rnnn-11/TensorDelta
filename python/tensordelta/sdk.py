@@ -25,7 +25,7 @@ from ._native import (
 
 _open_engines = []
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 
 class Store:
@@ -43,7 +43,7 @@ class Store:
         verify_dedup_bytes=True,
         encode_threads=1,
         restore_threads=0,
-        base_cache_bytes=1 << 30,
+        base_cache_bytes=2 << 30,
         force_strategy=-1,
         compress_full=False,
         async_queue_depth=2,

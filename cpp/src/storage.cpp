@@ -303,13 +303,28 @@ BlockStore::PutStats BlockStore::put_blocks(const std::vector<BlockId>& ids,
   // Track the file's logical end so pwrite offsets stay exact under mu_.
   struct stat st;
   if (::fstat(fd, &st) != 0) throw_errno("fstat segment", errno);
-  uint64_t off = static_cast<uint64_t>(st.st_size);
-  if (off == 0) {
+  uint64_t file_off = static_cast<uint64_t>(st.st_size);
+
+  // Coalesce small entry headers + payloads into 4 MiB sequential writes
+  // (reduces ~4,096 pwrite syscalls per 1.5 GiB checkpoint down to ~300).
+  constexpr size_t kFlushBytes = 4u << 20;
+  constexpr uint64_t kMaxBufferPayload = 2u << 20;
+  std::vector<uint8_t> write_buf;
+  write_buf.reserve(std::min<size_t>(kFlushBytes, ids.size() * (kEntryHeaderSize + 1024) + 8));
+
+  auto flush_buf = [&]() {
+    if (!write_buf.empty()) {
+      write_exact(fd, write_buf.data(), write_buf.size(), file_off);
+      write_buf.clear();
+    }
+  };
+
+  if (file_off == 0) {
     // Fresh segment: lay down the file header first.
     uint8_t shdr[8];
     std::memcpy(shdr, kSegmentMagic, 4);
     std::memcpy(shdr + 4, &kSegmentFormatVersion, 4);
-    write_exact(fd, shdr, sizeof(shdr), off);
+    write_buf.insert(write_buf.end(), shdr, shdr + sizeof(shdr));
   }
 
   for (size_t i = 0; i < ids.size(); ++i) {
@@ -325,6 +340,8 @@ BlockStore::PutStats BlockStore::put_blocks(const std::vector<BlockId>& ids,
         stats.locations[i] = it->second;
         continue;
       }
+      // Flush buffered bytes before reading back from the current segment.
+      if (it->second.segment_id == cur_segment_ && !write_buf.empty()) flush_buf();
       // Hash hit: confirm with a full byte comparison against stored data.
       auto rfd = get_read_fd(it->second.segment_id);
       std::vector<uint8_t> stored(static_cast<size_t>(size));
@@ -348,13 +365,25 @@ BlockStore::PutStats BlockStore::put_blocks(const std::vector<BlockId>& ids,
     std::memcpy(eh, &id.lo, 8);
     std::memcpy(eh + 8, &id.hi, 8);
     std::memcpy(eh + 16, &size, 8);
-    write_exact(fd, eh, sizeof(eh), off);
-    if (size > 0) write_exact(fd, payload, static_cast<size_t>(size), off);
 
+    const uint64_t entry_start = file_off + write_buf.size();
     BlockLocation loc;
     loc.segment_id = cur_segment_;
-    loc.offset = off - size;  // payload start
+    loc.offset = entry_start + kEntryHeaderSize;  // payload start
     loc.size = size;
+
+    if (size <= kMaxBufferPayload) {
+      if (!write_buf.empty() && write_buf.size() + kEntryHeaderSize + size > kFlushBytes)
+        flush_buf();
+      write_buf.insert(write_buf.end(), eh, eh + sizeof(eh));
+      if (size > 0) write_buf.insert(write_buf.end(), payload, payload + size);
+      if (write_buf.size() >= kFlushBytes) flush_buf();
+    } else {
+      write_buf.insert(write_buf.end(), eh, eh + sizeof(eh));
+      flush_buf();
+      if (size > 0) write_exact(fd, payload, static_cast<size_t>(size), file_off);
+    }
+
     if (dedup) index_.emplace(id, loc);
     // With dedup=false (full-rewrite baseline), locations are recovered from
     // the manifest on restore; the index intentionally stays clean.
@@ -365,6 +394,7 @@ BlockStore::PutStats BlockStore::put_blocks(const std::vector<BlockId>& ids,
     stats.bytes_written += size + kEntryHeaderSize;
   }
 
+  flush_buf();
   while (::fdatasync(fd) != 0) {
     if (errno != EINTR) throw_errno("fdatasync segment", errno);
   }

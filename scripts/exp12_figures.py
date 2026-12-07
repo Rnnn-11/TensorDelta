@@ -19,7 +19,9 @@ ALGO_LABEL = {
     "B1_fullcopy": "B1 FullCopy", "B2_fullcopy_zstd": "B2 FC+Zstd",
     "B3_dedup": "B3 Dedup", "B4_xor_zstd": "B4 XOR+Zstd",
     "B5_adaptive": "B5 Adaptive(no-shuf)", "B6_shuffle_zstd": "B6 Shuffle+Zstd",
+    "B6b_sub_shuffle_zstd": "B6b OrdSub+Zstd",
     "B7_adaptive_v2": "B7 Adaptive v2", "B8_v3_full_compress": "B8 v3 FullComp",
+    "B9_v4_ordsub_fullcomp": "B9 v4 OrdSub+FC",
     "LORA_BASE_ONCE": "BaseOnce+Adapter",
 }
 
@@ -42,8 +44,9 @@ def fig_space():
     fams = ["Full FT", "LoRA"]
     candidate_algos = [
         "B1_fullcopy", "B2_fullcopy_zstd", "B3_dedup", "B4_xor_zstd",
-        "B5_adaptive", "B6_shuffle_zstd", "B7_adaptive_v2",
-        "B8_v3_full_compress", "LORA_BASE_ONCE",
+        "B5_adaptive", "B6_shuffle_zstd", "B6b_sub_shuffle_zstd",
+        "B7_adaptive_v2", "B8_v3_full_compress", "B9_v4_ordsub_fullcomp",
+        "LORA_BASE_ONCE",
     ]
     algos = [a for a in candidate_algos if any((fam, a) in agg for fam in fams)]
     n_full_seeds = len({r["trace"] for r in rows if r["trace"].startswith("full")})

@@ -184,7 +184,7 @@ def build_model_and_opt(size, scenario, device):
         cfg = dict(vocab_size=4096, d_model=256, n_layers=4, n_heads=4, d_ff=1024)
     elif size == "medium":
         cfg = dict(vocab_size=32000, d_model=1024, n_layers=24, n_heads=16, d_ff=4096)
-    else:  # small (~110M params, GPT-2 Small scale)
+    else:  # small (134.32M params with untied lm_head, GPT-2 Small scale)
         cfg = dict(vocab_size=32000, d_model=768, n_layers=12, n_heads=12, d_ff=3072)
 
     lora_r = 16 if scenario == "lora_bf16" else 0
@@ -249,9 +249,16 @@ def run_baseline(mode, scenario, size, device, num_ckpts, steps_per_ckpt, thread
     elif mode == "td_xor_zstd":
         store = Store(work_dir, enable_delta=True, enable_shuffle=False, predict_mode=False, **td_kwargs)
     elif mode == "td_v2_sync":
-        store = Store(work_dir, enable_delta=True, enable_shuffle=True, predict_mode=True, **td_kwargs)
+        # v2 baseline: forced XOR+Shuffle+Zstd (or adaptive without compress_full)
+        store = Store(work_dir, enable_delta=True, enable_shuffle=True, predict_mode=True,
+                      force_strategy=5, compress_full=False, **td_kwargs)
     elif mode == "td_v2_async":
-        store = Store(work_dir, enable_delta=True, enable_shuffle=True, predict_mode=True, async_queue_depth=2, **td_kwargs)
+        store = Store(work_dir, enable_delta=True, enable_shuffle=True, predict_mode=True,
+                      force_strategy=5, compress_full=False, async_queue_depth=2, **td_kwargs)
+    elif mode == "td_v4_sync":
+        # v4: IEEE-754 OrdSub+ZigZag+Shuffle+Zstd + Full rotl1 compression + 4MiB write coalescing
+        store = Store(work_dir, enable_delta=True, enable_shuffle=True, predict_mode=True,
+                      compress_full=True, **td_kwargs)
 
     step_counter = 1
     try:
@@ -402,6 +409,9 @@ def main():
     ap.add_argument("--ckpts", type=int, default=6)
     ap.add_argument("--steps-per-ckpt", type=int, default=5)
     ap.add_argument("--threads", type=int, default=8)
+    ap.add_argument("--modes", nargs="+", default=None,
+                    help="subset of modes to run (e.g. td_v2_sync td_v4_sync)")
+    ap.add_argument("--out", default=None, help="optional output CSV path")
     ap.add_argument("--quick", action="store_true")
     ap.add_argument("--cpu", action="store_true")
     args = ap.parse_args()
@@ -416,7 +426,7 @@ def main():
     print(f"Device: {device} ({dev_name}) | size={args.size} | ckpts={args.ckpts} | threads={args.threads}")
 
     scenarios = ["full_bf16", "lora_bf16"] if args.scenario == "all" else [args.scenario]
-    modes = [
+    default_modes = [
         "torch_save",
         "safetensors",
         "torch_save_zstd",
@@ -424,9 +434,12 @@ def main():
         "td_xor_zstd",
         "td_v2_sync",
         "td_v2_async",
+        "td_v4_sync",
     ]
+    modes = args.modes if args.modes else default_modes
+    out_csv = Path(args.out) if args.out else RESULTS_CSV
 
-    RESULTS_CSV.parent.mkdir(parents=True, exist_ok=True)
+    out_csv.parent.mkdir(parents=True, exist_ok=True)
     rows = []
     for sc in scenarios:
         for m in modes:
@@ -438,11 +451,11 @@ def main():
         "scenario", "size", "mode", "num_ckpts", "logical_mib", "stored_mib",
         "ratio_pct", "mean_save_ms", "mean_stall_ms", "cold_restore_ms", "verify",
     ]
-    with open(RESULTS_CSV, "w", newline="") as f:
+    with open(out_csv, "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=fieldnames)
         w.writeheader()
         w.writerows(rows)
-    print(f"\nSaved results to {RESULTS_CSV}")
+    print(f"\nSaved results to {out_csv}")
     return 0
 
 
