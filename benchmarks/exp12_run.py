@@ -59,6 +59,11 @@ ALGOS = {
     "B5_adaptive": dict(enable_delta=True, force_strategy=-1,
                         enable_shuffle=False),
     "B6_shuffle_zstd": dict(enable_delta=True, force_strategy=5),
+    "B7_adaptive_v2": dict(enable_delta=True, force_strategy=-1,
+                           enable_shuffle=True, predict_mode=True),
+    "B8_v3_full_compress": dict(enable_delta=True, force_strategy=-1,
+                                enable_shuffle=True, predict_mode=True,
+                                compress_full=True),
 }
 
 

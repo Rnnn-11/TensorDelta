@@ -51,7 +51,7 @@ EngineParams make_params() {
 }
 
 std::string fresh_root(const std::string& tag) {
-  std::string root = "/data5/ddong/TensorDelta/data/td_longrun_" + tag;
+  std::string root = tdtest::test_data_root() + "/td_longrun_" + tag;
   std::string cmd = "rm -rf " + root;
   (void)system(cmd.c_str());  // best-effort; failures surface below
   return root;
@@ -215,7 +215,7 @@ double run_long_run(const std::string& root, int depth, const std::string& csv_p
 static void test_long_run_all_depths() {
   for (int depth : {1, 2, 4}) {
     std::string root = fresh_root("d" + std::to_string(depth));
-    std::string csv = "/data5/ddong/TensorDelta/results/longrun_memory_d" +
+    std::string csv = tdtest::test_results_root() + "/longrun_memory_d" +
                       std::to_string(depth) + ".csv";
     std::cout << "[long-run] depth=" << depth << " starting (" << kSaves
               << " checkpoints, " << (kTensorBytes >> 20) << " MiB each)\n";

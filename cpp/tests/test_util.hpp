@@ -3,11 +3,41 @@
 #pragma once
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <vector>
 
 namespace tdtest {
+
+inline std::string test_data_root() {
+  if (const char* env = std::getenv("TD_TEST_ROOT"); env && *env) {
+    std::error_code ec;
+    std::filesystem::create_directories(env, ec);
+    return env;
+  }
+  const std::string server_dir = "/data5/ddong/TensorDelta/data";
+  std::error_code ec;
+  if (std::filesystem::is_directory(server_dir, ec)) return server_dir;
+  const std::string fallback = "/tmp/tensordelta_tests";
+  std::filesystem::create_directories(fallback, ec);
+  return fallback;
+}
+
+inline std::string test_results_root() {
+  if (const char* env = std::getenv("TD_TEST_RESULTS"); env && *env) {
+    std::error_code ec;
+    std::filesystem::create_directories(env, ec);
+    return env;
+  }
+  const std::string server_dir = "/data5/ddong/TensorDelta/results";
+  std::error_code ec;
+  if (std::filesystem::is_directory(server_dir, ec)) return server_dir;
+  const std::string fallback = "/tmp/tensordelta_tests/results";
+  std::filesystem::create_directories(fallback, ec);
+  return fallback;
+}
 
 struct Failure {
   std::string expr;

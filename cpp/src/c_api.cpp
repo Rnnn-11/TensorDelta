@@ -160,6 +160,7 @@ td_handle td_engine_open_ex(const char* root, const td_engine_config* cfg) {
       p.restore_threads = cfg->restore_threads;
       p.base_cache_budget = cfg->base_cache_bytes;
       p.force_strategy = cfg->force_strategy;
+      p.compress_full = cfg->compress_full != 0;
     }
     return static_cast<td_handle>(new Engine(root ? root : "", p));
   } catch (const std::exception& e) {
@@ -457,8 +458,74 @@ char* td_list_checkpoints(td_handle h) {
 
 const char* td_last_error() { return g_last_error.c_str(); }
 
+static void fill_compact_stats(const CompactResult& r, td_compact_stats* out) {
+  if (!out) return;
+  out->checkpoints_before = r.checkpoints_before;
+  out->checkpoints_after = r.checkpoints_after;
+  out->checkpoints_deleted = r.checkpoints_deleted;
+  out->blocks_rebased = r.blocks_rebased;
+  out->blocks_copied_full = r.blocks_copied_full;
+  out->blocks_dedup_ref = r.blocks_dedup_ref;
+  out->blocks_copied_delta = r.blocks_copied_delta;
+  out->bytes_before = r.bytes_before;
+  out->bytes_after = r.bytes_after;
+  out->bytes_reclaimed = r.bytes_reclaimed;
+  out->elapsed_ms = r.elapsed_ms;
+}
+
+int td_delete_checkpoints(td_handle h, const uint64_t* ids, uint64_t count,
+                          td_compact_stats* stats_out) {
+  try {
+    if (!h) {
+      set_error("td_delete_checkpoints: null engine handle");
+      return -1;
+    }
+    if (stats_out) std::memset(stats_out, 0, sizeof(*stats_out));
+    std::vector<uint64_t> vec;
+    if (ids && count > 0) vec.assign(ids, ids + count);
+    CompactResult r = static_cast<Engine*>(h)->delete_checkpoints(vec);
+    fill_compact_stats(r, stats_out);
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e.what());
+    return -1;
+  }
+}
+
+int td_retain_last(td_handle h, uint64_t keep_count, td_compact_stats* stats_out) {
+  try {
+    if (!h) {
+      set_error("td_retain_last: null engine handle");
+      return -1;
+    }
+    if (stats_out) std::memset(stats_out, 0, sizeof(*stats_out));
+    CompactResult r = static_cast<Engine*>(h)->retain_last(static_cast<size_t>(keep_count));
+    fill_compact_stats(r, stats_out);
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e.what());
+    return -1;
+  }
+}
+
+int td_compact(td_handle h, td_compact_stats* stats_out) {
+  try {
+    if (!h) {
+      set_error("td_compact: null engine handle");
+      return -1;
+    }
+    if (stats_out) std::memset(stats_out, 0, sizeof(*stats_out));
+    CompactResult r = static_cast<Engine*>(h)->compact();
+    fill_compact_stats(r, stats_out);
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e.what());
+    return -1;
+  }
+}
+
 void td_free_str(char* s) { std::free(s); }
 
-const char* td_version() { return "tensordelta 0.5.0"; }
+const char* td_version() { return "tensordelta 0.6.0"; }
 
 }  // extern "C"

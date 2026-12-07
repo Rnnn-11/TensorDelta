@@ -28,6 +28,22 @@ class TdSaveStats(ctypes.Structure):
     ]
 
 
+class TdCompactStats(ctypes.Structure):
+    _fields_ = [
+        ("checkpoints_before", ctypes.c_uint64),
+        ("checkpoints_after", ctypes.c_uint64),
+        ("checkpoints_deleted", ctypes.c_uint64),
+        ("blocks_rebased", ctypes.c_uint64),
+        ("blocks_copied_full", ctypes.c_uint64),
+        ("blocks_dedup_ref", ctypes.c_uint64),
+        ("blocks_copied_delta", ctypes.c_uint64),
+        ("bytes_before", ctypes.c_uint64),
+        ("bytes_after", ctypes.c_uint64),
+        ("bytes_reclaimed", ctypes.c_uint64),
+        ("elapsed_ms", ctypes.c_double),
+    ]
+
+
 class TdEngineConfig(ctypes.Structure):
     _fields_ = [
         ("block_size", ctypes.c_uint64),
@@ -42,6 +58,7 @@ class TdEngineConfig(ctypes.Structure):
         ("restore_threads", ctypes.c_int),
         ("base_cache_bytes", ctypes.c_uint64),
         ("force_strategy", ctypes.c_int),
+        ("compress_full", ctypes.c_int),
     ]
 
 
@@ -131,6 +148,24 @@ def load_library():
     ]
     lib.td_list_checkpoints.restype = ctypes.c_void_p
     lib.td_list_checkpoints.argtypes = [ctypes.c_void_p]
+    lib.td_delete_checkpoints.restype = ctypes.c_int
+    lib.td_delete_checkpoints.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.c_uint64,
+        ctypes.POINTER(TdCompactStats),
+    ]
+    lib.td_retain_last.restype = ctypes.c_int
+    lib.td_retain_last.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint64,
+        ctypes.POINTER(TdCompactStats),
+    ]
+    lib.td_compact.restype = ctypes.c_int
+    lib.td_compact.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(TdCompactStats),
+    ]
     lib.td_last_error.restype = ctypes.c_char_p
     lib.td_free_str.restype = None
     lib.td_free_str.argtypes = [ctypes.c_void_p]

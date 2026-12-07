@@ -483,7 +483,8 @@ def cmd_replay(args):
                 stored = sum(p.stat().st_size for p in bdir.glob("*.pt"))
             else:
                 store = Store(str(bdir), block_size=1 << 20,
-                              encode_threads=8, restore_threads=8)
+                              encode_threads=8, restore_threads=8,
+                              compress_full=bool(args.compress_full))
                 saves = []
                 for s in CKPT_STEPS:
                     cid, ms = td_save(store, states[s], s)
@@ -551,7 +552,7 @@ def cmd_replay(args):
     td_keep = RUN_ROOT / f"td_store_{args.ref_run}"
     shutil.rmtree(td_keep, ignore_errors=True)
     store = Store(str(td_keep), block_size=1 << 20, encode_threads=8,
-                  restore_threads=8)
+                  restore_threads=8, compress_full=bool(args.compress_full))
     for st in CKPT_STEPS:
         store.save_tensors(states[st], f"step{st:02d}")
     store.close()
@@ -598,30 +599,48 @@ def cmd_resume(args):
         checks.write(json.dumps({"event": "td_load_ms", "ms": load_ms}) + "\n")
     dist.barrier()
     tdist0 = time.perf_counter()
-    keys = [None]
+    # Fast NCCL GPU broadcast (v3): 1 single metadata RPC + GPU-fabric tensor
+    # broadcasts (replaces the v2 per-tensor gloo TCP loop that took 107.6 s).
+    manifest_box = [None]
     if rank == 0:
-        keys = [sorted(payload[0].keys())]
-    dist.broadcast_object_list(keys, src=0, group=cpu_pg)
-    keylist = keys[0]
+        meta_list = []
+        for k in sorted(payload[0].keys()):
+            # Use np.asarray(..., order="C") instead of np.ascontiguousarray so
+            # 0-D scalar tensors (e.g. AdamW opt::*::step) preserve shape=().
+            arr = np.asarray(payload[0][k], order="C")
+            meta_list.append((k, list(arr.shape), str(arr.dtype)))
+        manifest_box[0] = meta_list
+    dist.broadcast_object_list(manifest_box, src=0, group=cpu_pg)
+    meta_list = manifest_box[0]
     state = {}
-    for k in keylist:                                # fixed tensor order
-        t = torch.from_numpy(payload[0][k]) if rank == 0 else torch.empty(0)
-        if rank != 0:
-            t = torch.empty(1)                       # placeholder, sized below
-        # broadcast shape then data
-        box = [None]
-        if rank == 0:
-            box[0] = (list(t.shape), str(t.dtype))
-        dist.broadcast_object_list(box, src=0, group=cpu_pg)
-        shape, dt = box[0]
-        buf = torch.zeros(shape, dtype=getattr(torch, dt.split(".")[-1]))
-        if rank == 0:
-            buf.copy_(t)
-        dist.broadcast(buf, src=0, group=cpu_pg)
-        state[k] = buf.numpy().copy()
+    for k, shape, np_dt_str in meta_list:            # fixed tensor order
+        np_dt = np.dtype(np_dt_str)
+        # NCCL supports int16 natively while older NCCL builds lack uint16;
+        # view uint16 (raw BF16 storage) as int16 during GPU broadcast.
+        if np_dt == np.uint16:
+            if rank == 0:
+                t_cpu = torch.from_numpy(
+                    np.asarray(payload[0][k], order="C").view(np.int16)
+                )
+                gpu_buf = t_cpu.to(device=device, non_blocking=True)
+            else:
+                gpu_buf = torch.empty(shape, dtype=torch.int16, device=device)
+            dist.broadcast(gpu_buf, src=0)
+            state[k] = gpu_buf.cpu().numpy().view(np.uint16).copy()
+        else:
+            t_dt = getattr(torch, np_dt_str)
+            if rank == 0:
+                t_cpu = torch.from_numpy(np.asarray(payload[0][k], order="C"))
+                gpu_buf = t_cpu.to(device=device, non_blocking=True)
+            else:
+                gpu_buf = torch.empty(shape, dtype=t_dt, device=device)
+            dist.broadcast(gpu_buf, src=0)
+            state[k] = gpu_buf.cpu().numpy().copy()
+    torch.cuda.synchronize(device)
     dist_ms = (time.perf_counter() - tdist0) * 1000.0
     if rank == 0:
-        checks.write(json.dumps({"event": "broadcast_ms", "ms": dist_ms}) + "\n")
+        checks.write(json.dumps({"event": "broadcast_ms", "ms": dist_ms,
+                                 "transport": "nccl_gpu"}) + "\n")
 
     step = restore_common_state(state, model, opt, device)
     nseq = GLOBAL_BATCH // world
@@ -733,7 +752,8 @@ def compare_resume(args):
     run = RUN_ROOT / args.run_dir
     worst = 0.0
     seq_lr_ok = True
-    for rank in range(8):
+    n_ranks = len(list(run.glob("trajectory_rank*.jsonl"))) or 8
+    for rank in range(n_ranks):
         ref_t = {json.loads(l)["step"]: json.loads(l)
                  for l in open(ref / f"trajectory_rank{rank}.jsonl")}
         new_t = {json.loads(l)["step"]: json.loads(l)
@@ -881,6 +901,8 @@ def main():
     ap.add_argument("--ref-run", default=None)
     ap.add_argument("--reps", type=int, default=1)
     ap.add_argument("--store", default=None)
+    ap.add_argument("--compress-full", action="store_true",
+                    help="enable TensorDelta v3 lossless Full/Rebase block compression")
     ap.add_argument("--seed", type=int, default=SEED,
                     help="training/shard seed (train and resume must match)")
     ap.add_argument("--expect", choices=["strict", "equivalent", "loss_abs"],

@@ -32,7 +32,7 @@ std::atomic<int> g_signals{0};
 void alarm_handler(int) { g_signals.fetch_add(1, std::memory_order_relaxed); }
 
 std::string fresh_root() {
-  std::string root = "/data5/ddong/TensorDelta/data/td_eintr";
+  std::string root = tdtest::test_data_root() + "/td_eintr";
   (void)system(("rm -rf " + root).c_str());
   return root;
 }

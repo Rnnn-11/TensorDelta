@@ -21,7 +21,7 @@ using namespace tdtest;
 namespace {
 
 std::string fresh_root(const std::string& tag) {
-  std::string root = "/data5/ddong/TensorDelta/data/td_test_async_" + tag;
+  std::string root = tdtest::test_data_root() + "/td_test_async_" + tag;
   std::string cmd = "rm -rf " + root;
   (void)system(cmd.c_str());  // best-effort; failures surface below
   return root;

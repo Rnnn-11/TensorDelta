@@ -1,0 +1,14 @@
+=== TensorDelta v3 Benchmark Suite ===
+
+--- Bench A & B: 30-version Training Stream (16 MiB/ckpt, 480 MiB logical) ---
+[Stream] v2_adaptive_no_gc          | v0=16.00 MiB (77.96 ms) | final=298.36 MiB (62.16% of 480 MiB) | peak=298.36 MiB | later_avg=59.14 ms | restore_avg=21.90 ms | verified=30 ckpts PASS
+[Stream] v3_compress_full_no_gc     | v0=13.08 MiB (62.74 ms) | final=290.17 MiB (60.45% of 480 MiB) | peak=290.17 MiB | later_avg=62.69 ms | restore_avg=19.34 ms | verified=30 ckpts PASS
+[Stream] v3_compress_full_retain5   | v0=13.08 MiB (63.27 ms) | final=51.45 MiB (10.72% of 480 MiB) | peak=99.87 MiB | later_avg=69.71 ms | restore_avg=19.95 ms | compact=5x (avg 348.62 ms, reclaimed 238.69 MiB) | verified=5 ckpts PASS
+
+--- Bench C: Hot-Path Verification (32 MiB ckpt, cold base_cache=0) ---
+[HotPath] threads=1 | cold_delta_wall=256.18 ms (base_misses=32, encode_wall=177.60 ms) | rebase_wall=117.73 ms (base_misses=0, encode_wall=0.00 ms, full=32)
+[HotPath] threads=8 | cold_delta_wall=122.64 ms (base_misses=32, encode_wall=32.84 ms) | rebase_wall=110.10 ms (base_misses=0, encode_wall=0.00 ms, full=32)
+[Strategy] mode=adaptive_all5 | save_wall=157.06 ms | encode_wall=44.86 ms | delta=22.98 MiB
+[Strategy] mode=forced_shuffle_zstd | save_wall=123.69 ms | encode_wall=15.53 ms | delta=22.98 MiB
+
+BENCH_COMPACTION_OK

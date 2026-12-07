@@ -15,6 +15,10 @@ struct AsyncWriter::Job {
   std::atomic<int> state{kQueued};
   SaveResult result;
   std::string error;
+  // Per-job completion synchronization so await()/durable() are always
+  // wake-safe even across multiple AsyncWriter instances sharing an Engine.
+  mutable std::mutex done_mu;
+  std::condition_variable done_cv;
 
   // Unified state predicates — every state check in this file goes through
   // these, so a comparison-direction slip cannot recur.
@@ -123,8 +127,8 @@ AsyncWriter::Handle AsyncWriter::stage(const std::string& name,
 
 SaveResult AsyncWriter::await(const Handle& h) {
   auto job = h.ptr();
-  std::unique_lock<std::mutex> lk(mu_);
-  cv_done_.wait(lk, [&] { return Job::is_terminal(job->state.load()); });
+  std::unique_lock<std::mutex> lk(job->done_mu);
+  job->done_cv.wait(lk, [&] { return Job::is_terminal(job->state.load()); });
   if (Job::is_failed(job->state.load()))
     throw std::runtime_error("async save failed: " + job->error);
   return job->result;
@@ -132,7 +136,7 @@ SaveResult AsyncWriter::await(const Handle& h) {
 
 bool AsyncWriter::durable(const Handle& h) const {
   auto job = h.ptr();
-  std::lock_guard<std::mutex> lk(mu_);
+  std::lock_guard<std::mutex> lk(job->done_mu);
   return Job::is_durable(job->state.load());  // FAILED is NOT durable
 }
 
@@ -159,29 +163,40 @@ void AsyncWriter::worker_loop() {
       job->state.store(Job::kRunning);
     }
 
+    SaveResult res;
+    std::string err;
+    bool ok = false;
     try {
       std::vector<TensorData> datas;
       datas.reserve(job->buffers.size());
       for (auto& b : job->buffers)
         datas.push_back(TensorData{b.meta, b.bytes.data()});
-      job->result = engine_.save(job->name, datas);
-      std::lock_guard<std::mutex> lk(mu_);
-      job->state.store(Job::kDurable);
-      job->release_memory();  // payloads are dead after save; free now
-      --outstanding_;
+      res = engine_.save(job->name, datas);
+      ok = true;
     } catch (const std::exception& e) {
-      job->error = e.what();
-      std::lock_guard<std::mutex> lk(mu_);
-      job->state.store(Job::kFailed);
-      job->release_memory();
-      --outstanding_;
+      err = e.what();
+    } catch (...) {
+      err = "unknown exception during async save";
     }
 
     {
-      // Notify under the lock: awaiters check the job state as their
-      // predicate under the same mutex, so this closes the lost-wakeup
-      // window (state change and notification are ordered with the check).
+      // Lock order: mu_ -> job->done_mu (await/durable only lock done_mu).
+      // Update outstanding_ before signaling completion so callers observing
+      // await() completion see consistent in_flight() state.
       std::lock_guard<std::mutex> lk(mu_);
+      --outstanding_;
+      {
+        std::lock_guard<std::mutex> jlk(job->done_mu);
+        if (ok) {
+          job->result = std::move(res);
+          job->state.store(Job::kDurable);
+        } else {
+          job->error = std::move(err);
+          job->state.store(Job::kFailed);
+        }
+        job->release_memory();  // payloads are dead after save; free now
+      }
+      job->done_cv.notify_all();
       cv_done_.notify_all();
       cv_push_.notify_all();  // capacity slot freed
       if (outstanding_ == 0) cv_idle_.notify_all();

@@ -216,6 +216,28 @@ uint32_t BlockStore::segment_count() const {
   return next_segment_id_;
 }
 
+void BlockStore::replace_index(
+    std::unordered_map<BlockId, BlockLocation, BlockIdHasher> next_index) {
+  std::lock_guard<std::mutex> lk(mu_);
+  index_ = std::move(next_index);
+}
+
+uint64_t BlockStore::total_segment_bytes() const {
+  uint64_t total = 0;
+  DIR* d = ::opendir(blocks_dir_.c_str());
+  if (!d) return 0;
+  while (dirent* e = ::readdir(d)) {
+    std::string n = e->d_name;
+    if (n.size() == 16 && n.compare(0, 4, "seg_") == 0 && n.compare(12, 4, ".tds") == 0) {
+      struct stat st;
+      if (::stat((blocks_dir_ + "/" + n).c_str(), &st) == 0 && st.st_size > 0)
+        total += static_cast<uint64_t>(st.st_size);
+    }
+  }
+  ::closedir(d);
+  return total;
+}
+
 void BlockStore::gc_unreferenced(const std::set<std::pair<uint32_t, uint64_t>>& referenced) {
   std::lock_guard<std::mutex> lk(mu_);
 

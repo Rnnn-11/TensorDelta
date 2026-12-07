@@ -51,11 +51,16 @@ namespace td {
 
 struct BlockEntry {
   enum Kind : uint8_t { kFull = 0, kRef = 1, kDelta = 2 };
+  // Encoding of kFull payloads stored in blocks/ (zero-breaking Manifest v2):
+  //   0 = raw bytes (v2 default, payload_id unused/zero)
+  //   1 = zstd(raw) (stored in blocks/ under payload_id)
+  //   2 = zstd(byte_shuffle(raw, elem_size)) (stored in blocks/ under payload_id)
+  enum FullEncoding : uint8_t { kFullRaw = 0, kFullZstd = 1, kFullShuffleZstd = 2 };
   uint8_t kind = kFull;
-  uint8_t strategy = 0;  // DeltaStrategy for kDelta (see delta.hpp)
+  uint8_t strategy = 0;  // DeltaStrategy for kDelta; FullEncoding for kFull
   BlockId content_id;    // hash of the block's raw bytes
   BlockLocation loc;     // Full: content loc; Delta: encoded payload loc
-  BlockId payload_id;    // Delta: hash of encoded payload
+  BlockId payload_id;    // Delta or compressed Full: hash of stored payload
   BlockId base_id;       // Delta: content id of the base block
   uint32_t chain_depth = 0;
   uint64_t raw_size = 0;  // block's raw byte size (last block may be short)

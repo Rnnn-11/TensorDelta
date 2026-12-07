@@ -47,6 +47,40 @@ double ms_since(std::chrono::steady_clock::time_point t0) {
   return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
+struct CompressedFull {
+  uint8_t strategy = BlockEntry::kFullRaw;
+  std::vector<uint8_t> encoded;  // empty when strategy == kFullRaw
+  BlockId payload_id;            // hash of encoded when compressed, else raw content_id
+};
+
+CompressedFull maybe_compress_full_block(const uint8_t* raw, uint64_t sz,
+                                         const BlockId& raw_id, uint8_t elem_size,
+                                         const EngineParams& params) {
+  CompressedFull out;
+  out.strategy = BlockEntry::kFullRaw;
+  out.payload_id = raw_id;
+  if (!params.compress_full || params.disable_dedup || sz == 0) return out;
+
+  const size_t threshold =
+      static_cast<size_t>(static_cast<double>(sz) * (1.0 - params.min_gain));
+  std::vector<uint8_t> cand;
+  uint8_t cand_strategy = BlockEntry::kFullRaw;
+  if (params.enable_shuffle && elem_size >= 2 && sz >= elem_size) {
+    auto shuf = byte_shuffle(raw, static_cast<size_t>(sz), elem_size);
+    cand = zstd_compress(shuf.data(), shuf.size(), params.zstd_level);
+    cand_strategy = BlockEntry::kFullShuffleZstd;
+  } else {
+    cand = zstd_compress(raw, static_cast<size_t>(sz), params.zstd_level);
+    cand_strategy = BlockEntry::kFullZstd;
+  }
+  if (cand.size() <= threshold) {
+    out.payload_id = hash_block(cand.data(), cand.size());
+    out.encoded = std::move(cand);
+    out.strategy = cand_strategy;
+  }
+  return out;
+}
+
 }  // namespace
 
 struct Engine::StoreLock {
@@ -54,7 +88,9 @@ struct Engine::StoreLock {
   explicit StoreLock(const std::string& root) : directory(-1) {
     if (root.empty()) throw std::invalid_argument("store directory must not be empty");
     ensure_store_directory(std::filesystem::absolute(root));
-    directory.fd = ::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    do {
+      directory.fd = ::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    } while (directory.fd < 0 && errno == EINTR);
     if (directory.fd < 0) file_io::throw_errno("open store directory " + root, errno);
     while (::flock(directory.fd, LOCK_EX | LOCK_NB) != 0) {
       if (errno != EINTR) file_io::throw_errno("acquire exclusive store lock " + root, errno);
@@ -79,10 +115,16 @@ Engine::Engine(std::string root, const EngineParams& params)
   std::set<std::pair<uint32_t, uint64_t>> ref_content, ref_delta;
   for (const auto& cp : manifest_.checkpoints) {
     for (const auto& t : cp.tensors) {
+      const uint8_t elem_size = float_elem_size(t.meta.dtype);
       for (const auto& b : t.blocks) {
         if (b.kind == BlockEntry::kFull) {
           ref_content.emplace(b.loc.segment_id, b.loc.offset);
-          store_.register_location(b.content_id, b.loc);
+          const BlockId stored_id =
+              (b.strategy == BlockEntry::kFullRaw) ? b.content_id : b.payload_id;
+          store_.register_location(stored_id, b.loc);
+          content_meta_.emplace(
+              b.content_id,
+              ContentMeta{b.loc, b.strategy, elem_size, stored_id, b.raw_size});
         } else if (b.kind == BlockEntry::kDelta) {
           ref_delta.emplace(b.loc.segment_id, b.loc.offset);
           delta_store_.register_location(b.payload_id, b.loc);
@@ -93,7 +135,7 @@ Engine::Engine(std::string root, const EngineParams& params)
   for (const auto& cp : manifest_.checkpoints) {
     for (const auto& t : cp.tensors) {
       for (const auto& b : t.blocks) {
-        if (b.kind == BlockEntry::kRef && !store_.find(b.content_id))
+        if (b.kind == BlockEntry::kRef && !content_meta_.count(b.content_id))
           throw std::runtime_error("manifest: Ref has no committed Full block: " + b.content_id.hex());
       }
     }
@@ -101,6 +143,68 @@ Engine::Engine(std::string root, const EngineParams& params)
   store_.gc_unreferenced(ref_content);
   delta_store_.gc_unreferenced(ref_delta);
   ::unlink((manifest_path(root_) + ".tmp").c_str());
+}
+
+void Engine::rebuild_content_meta_locked() {
+  content_meta_.clear();
+  for (const auto& cp : manifest_.checkpoints) {
+    for (const auto& t : cp.tensors) {
+      const uint8_t elem_size = float_elem_size(t.meta.dtype);
+      for (const auto& b : t.blocks) {
+        if (b.kind == BlockEntry::kFull) {
+          const BlockId stored_id =
+              (b.strategy == BlockEntry::kFullRaw) ? b.content_id : b.payload_id;
+          content_meta_.emplace(
+              b.content_id,
+              ContentMeta{b.loc, b.strategy, elem_size, stored_id, b.raw_size});
+        }
+      }
+    }
+  }
+}
+
+void Engine::decode_full_content(const ContentMeta& cm, const BlockId& expected_content_id,
+                                 std::vector<uint8_t>& out) const {
+  if (cm.full_strategy == BlockEntry::kFullRaw) {
+    store_.get_block(expected_content_id, cm.loc, out);
+    return;
+  }
+  std::vector<uint8_t> enc;
+  store_.get_block(cm.payload_id, cm.loc, enc);
+  if (cm.full_strategy == BlockEntry::kFullZstd) {
+    out = zstd_decompress(enc.data(), enc.size(), static_cast<size_t>(cm.raw_size));
+  } else if (cm.full_strategy == BlockEntry::kFullShuffleZstd) {
+    auto shuf = zstd_decompress(enc.data(), enc.size(), static_cast<size_t>(cm.raw_size));
+    out = byte_unshuffle(shuf.data(), shuf.size(), cm.elem_size);
+  } else {
+    throw std::runtime_error("decode_full_content: unsupported full strategy " +
+                             std::to_string(cm.full_strategy));
+  }
+  if (out.size() != cm.raw_size)
+    throw std::runtime_error("decode_full_content: size mismatch for id " +
+                             expected_content_id.hex());
+  BlockId actual = hash_block(out.data(), out.size());
+  if (!(actual == expected_content_id))
+    throw std::runtime_error("decode_full_content: raw content hash mismatch for id " +
+                             expected_content_id.hex());
+}
+
+bool Engine::probe_content(const BlockId& content_id, const uint8_t* payload,
+                           uint64_t size, bool verify_bytes) const {
+  auto it = content_meta_.find(content_id);
+  if (it == content_meta_.end()) return false;
+  if (!verify_bytes) return true;
+  const ContentMeta& cm = it->second;
+  if (cm.raw_size != size)
+    throw std::runtime_error("probe: 128-bit hash collision suspected for id " +
+                             content_id.hex() + " (size mismatch)");
+  std::vector<uint8_t> stored;
+  decode_full_content(cm, content_id, stored);
+  if (stored.size() != size ||
+      (size > 0 && std::memcmp(stored.data(), payload, static_cast<size_t>(size)) != 0))
+    throw std::runtime_error("probe: 128-bit hash collision suspected for id " +
+                             content_id.hex() + " (bytes differ but hashes match)");
+  return true;
 }
 
 Engine::Engine(std::string root, uint64_t block_size) : Engine(std::move(root), [block_size] {
@@ -123,6 +227,7 @@ SaveResult Engine::save(const std::string& checkpoint_name,
   std::vector<BlockId> ids;
   std::vector<const uint8_t*> payloads;
   std::vector<uint64_t> sizes;
+  std::vector<uint8_t> elem_sizes;
   size_t total_blocks = 0;
   for (size_t ti = 0; ti < tensors.size(); ++ti) {
     const auto& t = tensors[ti];
@@ -132,15 +237,37 @@ SaveResult Engine::save(const std::string& checkpoint_name,
     total_blocks += per_tensor_refs[ti].size();
     result.logical_bytes += t.meta.nbytes;
   }
-  ids.reserve(total_blocks);
+  ids.resize(total_blocks);
   payloads.reserve(total_blocks);
   sizes.reserve(total_blocks);
+  elem_sizes.reserve(total_blocks);
   for (size_t ti = 0; ti < tensors.size(); ++ti) {
+    const uint8_t es = float_elem_size(tensors[ti].meta.dtype);
     for (const auto& r : per_tensor_refs[ti]) {
-      const uint8_t* p = tensors[ti].data + r.offset;
-      ids.push_back(hash_block(p, r.size));
-      payloads.push_back(p);
+      payloads.push_back(tensors[ti].data + r.offset);
       sizes.push_back(r.size);
+      elem_sizes.push_back(es);
+    }
+  }
+  {
+    int hash_nt = params_.encode_threads;
+    if (hash_nt <= 0) hash_nt = static_cast<int>(std::thread::hardware_concurrency());
+    hash_nt = std::max(1, std::min<int>(hash_nt, static_cast<int>(total_blocks / 16)));
+    if (hash_nt <= 1 || total_blocks < 32) {
+      for (size_t k = 0; k < total_blocks; ++k) ids[k] = hash_block(payloads[k], sizes[k]);
+    } else {
+      std::vector<std::thread> pool;
+      pool.reserve(static_cast<size_t>(hash_nt - 1));
+      for (int tid = 1; tid < hash_nt; ++tid) {
+        pool.emplace_back([&, tid] {
+          for (size_t k = static_cast<size_t>(tid); k < total_blocks;
+               k += static_cast<size_t>(hash_nt))
+            ids[k] = hash_block(payloads[k], sizes[k]);
+        });
+      }
+      for (size_t k = 0; k < total_blocks; k += static_cast<size_t>(hash_nt))
+        ids[k] = hash_block(payloads[k], sizes[k]);
+      for (auto& th : pool) th.join();
     }
   }
 
@@ -175,7 +302,12 @@ SaveResult Engine::save(const std::string& checkpoint_name,
   // 0 = needs finalization, 1 = task created, 2 = finalized.
   struct EncodeTask {
     size_t k = 0;
-    std::shared_ptr<const std::vector<uint8_t>> base;  // immutable shared base
+    std::shared_ptr<const std::vector<uint8_t>> base;  // non-null on base_cache hit
+    // Populated on base_cache miss so workers resolve from disk in parallel
+    // (freeing each resolved buffer right after encoding to cap peak RSS).
+    uint32_t miss_cp_pos = 0;
+    const std::string* miss_tensor_name = nullptr;
+    uint32_t miss_bidx = 0;
     uint64_t size = 0;
     uint32_t chain = 0;
     uint8_t elem_size = 1;
@@ -183,13 +315,12 @@ SaveResult Engine::save(const std::string& checkpoint_name,
     DeltaParams dp;
     bool has_force = false;
     DeltaStrategy forced = DeltaStrategy::kFull;
+    double base_ms = 0.0;
     double dec_ms = 0.0;
     DeltaDecision dec;
-    const uint8_t* base_data() const { return base->data(); }
   };
   std::vector<EncodeTask> tasks;
   std::vector<uint8_t> decided(total_blocks, 0);
-  std::shared_ptr<const std::vector<uint8_t>> base_shared;  // per-block base buffer
   {
     size_t k = 0;
     for (size_t ti = 0; ti < tensors.size(); ++ti) {
@@ -204,7 +335,7 @@ SaveResult Engine::save(const std::string& checkpoint_name,
 
         auto t_probe = std::chrono::steady_clock::now();
         bool dedup_hit = !params_.disable_dedup &&
-                         store_.probe(ids[k], payloads[k], sizes[k], params_.verify_dedup_bytes);
+                         probe_content(ids[k], payloads[k], sizes[k], params_.verify_dedup_bytes);
         result.delta.probe_ms += ms_since(t_probe);
         if (dedup_hit) {
           be.kind = BlockEntry::kRef;
@@ -213,39 +344,37 @@ SaveResult Engine::save(const std::string& checkpoint_name,
           continue;
         }
 
-        // Delta candidate decisions are deferred to the parallel encode
-        // phase; collect tasks here (serial: probe + base materialization).
+        // Delta candidate decisions are deferred to the parallel encode phase.
+        // Short-circuit Rebase BEFORE base lookup / encoding when chain depth
+        // already exceeds max_chain_depth (avoids wasted disk walk + zstd).
         if (params_.enable_delta && !params_.disable_dedup && prev_cp) {
           auto it = prev_tensor_by_name.find(te.meta.name);
           const BlockEntry* prev_be = nullptr;
           if (it != prev_tensor_by_name.end() && bi < prev_cp->tensors[it->second].blocks.size())
             prev_be = &prev_cp->tensors[it->second].blocks[bi];
 
-          if (prev_be && prev_be->raw_size == be.raw_size) {
-            // Materialize the base: hit the base cache (validated by
-            // content_id, so a stale entry can never be used), otherwise
-            // walk the chain.
+          const uint32_t next_chain =
+              (prev_be && prev_be->kind == BlockEntry::kDelta) ? prev_be->chain_depth + 1 : 1;
+          if (prev_be && prev_be->raw_size == be.raw_size &&
+              next_chain <= params_.max_chain_depth) {
+            EncodeTask task;
+            task.k = k;
             auto t_base = std::chrono::steady_clock::now();
             BaseKey key{te.meta.name, static_cast<uint32_t>(bi)};
             auto cit = base_cache_.find(key);
             if (cit != base_cache_.end() && cit->second.content_id == prev_be->content_id) {
               ++result.delta.base_cache_hits;
-              base_shared = cit->second.bytes;  // zero-copy: immutable shared buffer
+              task.base = cit->second.bytes;  // zero-copy: immutable shared buffer
             } else {
               ++result.delta.base_cache_misses;
-              uint32_t walk = 0;
-              std::vector<uint8_t> resolved;
-              resolve_block(static_cast<uint32_t>(prev_pos), te.meta.name,
-                            static_cast<uint32_t>(bi), resolved, walk);
-              base_shared = std::make_shared<const std::vector<uint8_t>>(std::move(resolved));
+              task.miss_cp_pos = static_cast<uint32_t>(prev_pos);
+              task.miss_tensor_name = &tensors[ti].meta.name;
+              task.miss_bidx = static_cast<uint32_t>(bi);
             }
             result.delta.base_ms += ms_since(t_base);
 
-            EncodeTask task;
-            task.k = k;
-            task.base = base_shared;  // immutable shared buffer, zero-copy
             task.size = be.raw_size;
-            task.chain = prev_be->kind == BlockEntry::kDelta ? prev_be->chain_depth + 1 : 1;
+            task.chain = next_chain;
             task.elem_size = elem_size;
             task.base_content_id = prev_be->content_id;
             task.dp.zstd_level = params_.zstd_level;
@@ -265,7 +394,7 @@ SaveResult Engine::save(const std::string& checkpoint_name,
             continue;
           }
         }
-        // No delta candidate possible: store as Full.
+        // No delta candidate possible (or Rebase due to max_chain_depth): store as Full.
         be.kind = BlockEntry::kFull;
         ++result.delta.blocks_full_new;
         ++result.delta.strategy_counts[static_cast<size_t>(DeltaStrategy::kFull)];
@@ -282,31 +411,22 @@ SaveResult Engine::save(const std::string& checkpoint_name,
     if (nt <= 0) nt = static_cast<int>(std::thread::hardware_concurrency());
     nt = std::max(1, std::min<int>(nt, static_cast<int>(tasks.size())));
     auto encode_one = [&](EncodeTask& t) {
+      std::vector<uint8_t> resolved_local;
+      const uint8_t* base_ptr = nullptr;
+      if (t.base) {
+        base_ptr = t.base->data();
+      } else {
+        auto tb0 = std::chrono::steady_clock::now();
+        uint32_t walk = 0;
+        resolve_block(t.miss_cp_pos, *t.miss_tensor_name, t.miss_bidx, resolved_local, walk);
+        t.base_ms = ms_since(tb0);
+        base_ptr = resolved_local.data();
+      }
       auto t0 = std::chrono::steady_clock::now();
-      t.dec = encode_delta(t.base_data(), payloads[t.k], t.size, t.dp);
-      if (t.has_force && t.forced != t.dec.strategy) {
-        // Experiment mode: force a strategy regardless of the decision.
-        std::vector<uint8_t> delta_raw(t.size);
-        for (uint64_t i = 0; i < t.size; ++i)
-          delta_raw[i] = t.base_data()[i] ^ payloads[t.k][i];
-        if (t.forced == DeltaStrategy::kZstd) {
-          t.dec.encoded = zstd_compress(delta_raw.data(), t.size, t.dp.zstd_level);
-        } else if (t.forced == DeltaStrategy::kSparse) {
-          t.dec.encoded = sparse_encode(delta_raw.data(), t.size, {t.dp.sparse_gap});
-        } else if (t.forced == DeltaStrategy::kWordVarint) {
-          t.dec.encoded = wordvarint_encode(delta_raw.data(), t.size);
-        } else if (t.forced == DeltaStrategy::kSparseZstd) {
-          auto sp = sparse_encode(delta_raw.data(), t.size, {t.dp.sparse_gap});
-          t.dec.encoded = zstd_compress(sp.data(), sp.size(), t.dp.zstd_level);
-        } else if (t.forced == DeltaStrategy::kShuffleZstd) {
-          auto sh = byte_shuffle(delta_raw.data(), t.size, t.elem_size);
-          t.dec.encoded = zstd_compress(sh.data(), sh.size(), t.dp.zstd_level);
-        } else {
-          t.dec.encoded.clear();
-        }
-        t.dec.strategy = t.forced;
-        t.dec.encoded_size =
-            t.forced == DeltaStrategy::kFull ? t.size : t.dec.encoded.size();
+      if (t.has_force) {
+        t.dec = encode_delta_forced(t.forced, base_ptr, payloads[t.k], t.size, t.dp);
+      } else {
+        t.dec = encode_delta(base_ptr, payloads[t.k], t.size, t.dp);
       }
       t.dec_ms = ms_since(t0);
     };
@@ -338,7 +458,10 @@ SaveResult Engine::save(const std::string& checkpoint_name,
       for (auto& th : pool) th.join();
       if (eptr) std::rethrow_exception(eptr);
     }
-    for (const auto& t : tasks) result.delta.encode_ms += t.dec_ms;
+    for (const auto& t : tasks) {
+      result.delta.base_ms += t.base_ms;
+      result.delta.encode_ms += t.dec_ms;
+    }
     result.delta.encode_wall_ms += ms_since(t_enc_wall);
   }
 
@@ -387,30 +510,151 @@ SaveResult Engine::save(const std::string& checkpoint_name,
   const uint32_t previous_next_delta_segment = manifest_.next_delta_segment_id;
   bool checkpoint_added = false;
   bool published = false;
+  std::vector<std::pair<BlockId, ContentMeta>> new_content_metas;
   try {
+    // --- Optional parallel lossless Full-block compression (v3) ---
+    struct FullTask {
+      size_t k = 0;
+      uint8_t elem_size = 1;
+      double enc_ms = 0.0;
+      CompressedFull cf;
+    };
+    std::vector<FullTask> full_tasks;
+    std::vector<std::pair<size_t, size_t>> dup_full_slots;  // (k, first_task_idx)
+    if (!pending_full.empty()) {
+      full_tasks.reserve(pending_full.size());
+      std::unordered_map<BlockId, size_t, BlockIdHasher> seen_full;
+      for (size_t k : pending_full) {
+        if (!params_.disable_dedup) {
+          auto it = seen_full.find(ids[k]);
+          if (it != seen_full.end()) {
+            const size_t first_k = full_tasks[it->second].k;
+            if (params_.verify_dedup_bytes) {
+              if (sizes[k] != sizes[first_k] ||
+                  (sizes[k] > 0 &&
+                   std::memcmp(payloads[k], payloads[first_k], static_cast<size_t>(sizes[k])) != 0))
+                throw std::runtime_error("save: 128-bit hash collision suspected for id " +
+                                         ids[k].hex() + " (intra-checkpoint bytes differ)");
+            }
+            dup_full_slots.emplace_back(k, it->second);
+            continue;
+          }
+          seen_full.emplace(ids[k], full_tasks.size());
+        }
+        FullTask ft;
+        ft.k = k;
+        ft.elem_size = elem_sizes[k];
+        ft.cf.strategy = BlockEntry::kFullRaw;
+        ft.cf.payload_id = ids[k];
+        full_tasks.push_back(std::move(ft));
+      }
+
+      if (params_.compress_full && !params_.disable_dedup && !full_tasks.empty()) {
+        auto t_fc_wall = std::chrono::steady_clock::now();
+        int fnt = params_.encode_threads;
+        if (fnt <= 0) fnt = static_cast<int>(std::thread::hardware_concurrency());
+        fnt = std::max(1, std::min<int>(fnt, static_cast<int>(full_tasks.size())));
+        auto compress_one = [&](FullTask& ft) {
+          auto t0 = std::chrono::steady_clock::now();
+          ft.cf = maybe_compress_full_block(payloads[ft.k], sizes[ft.k], ids[ft.k],
+                                            ft.elem_size, params_);
+          ft.enc_ms = ms_since(t0);
+        };
+        if (fnt <= 1) {
+          for (auto& ft : full_tasks) compress_one(ft);
+        } else {
+          std::vector<std::thread> pool;
+          std::exception_ptr eptr;
+          std::mutex err_mu;
+          for (int tid = 1; tid < fnt; ++tid) {
+            pool.emplace_back([&, tid] {
+              try {
+                for (size_t i = static_cast<size_t>(tid); i < full_tasks.size();
+                     i += static_cast<size_t>(fnt))
+                  compress_one(full_tasks[i]);
+              } catch (...) {
+                std::lock_guard<std::mutex> el(err_mu);
+                if (!eptr) eptr = std::current_exception();
+              }
+            });
+          }
+          try {
+            for (size_t i = 0; i < full_tasks.size(); i += static_cast<size_t>(fnt))
+              compress_one(full_tasks[i]);
+          } catch (...) {
+            std::lock_guard<std::mutex> el(err_mu);
+            if (!eptr) eptr = std::current_exception();
+          }
+          for (auto& th : pool) th.join();
+          if (eptr) std::rethrow_exception(eptr);
+        }
+        for (const auto& ft : full_tasks) result.delta.encode_ms += ft.enc_ms;
+        result.delta.encode_wall_ms += ms_since(t_fc_wall);
+      }
+    }
+
     // --- Batch-write Full blocks ---
     auto t_put = std::chrono::steady_clock::now();
-    if (!pending_full.empty()) {
+    if (!full_tasks.empty()) {
       std::vector<BlockId> pids;
       std::vector<const uint8_t*> ppay;
       std::vector<uint64_t> psz;
-      pids.reserve(pending_full.size());
-      for (size_t k : pending_full) {
-        pids.push_back(ids[k]);
-        ppay.push_back(payloads[k]);
-        psz.push_back(sizes[k]);
+      pids.reserve(full_tasks.size());
+      ppay.reserve(full_tasks.size());
+      psz.reserve(full_tasks.size());
+      for (const auto& ft : full_tasks) {
+        if (ft.cf.strategy == BlockEntry::kFullRaw) {
+          pids.push_back(ids[ft.k]);
+          ppay.push_back(payloads[ft.k]);
+          psz.push_back(sizes[ft.k]);
+        } else {
+          pids.push_back(ft.cf.payload_id);
+          ppay.push_back(ft.cf.encoded.data());
+          psz.push_back(ft.cf.encoded.size());
+        }
       }
       BlockStore::PutStats ps =
           store_.put_blocks(pids, ppay, psz, !params_.disable_dedup, params_.verify_dedup_bytes);
       result.blocks_new = ps.blocks_new;
       result.bytes_written = ps.bytes_written;
-      for (size_t i = 0; i < pending_full.size(); ++i) {
-        const BlockLocation* loc = store_.find(ids[pending_full[i]]);
-        if (!loc && !params_.disable_dedup)
-          throw std::runtime_error("save: missing location for new block");
-        // With dedup disabled the index is bypassed; the written location comes
-        // straight from PutStats.
-        entries[pending_full[i]].loc = params_.disable_dedup ? ps.locations[i] : *loc;
+      new_content_metas.reserve(full_tasks.size());
+      for (size_t i = 0; i < full_tasks.size(); ++i) {
+        const auto& ft = full_tasks[i];
+        BlockEntry& be = entries[ft.k];
+        be.strategy = ft.cf.strategy;
+        be.payload_id = (ft.cf.strategy == BlockEntry::kFullRaw) ? BlockId{} : ft.cf.payload_id;
+        be.loc = ps.locations[i];
+        if (ft.cf.strategy != BlockEntry::kFullRaw) ++result.delta.blocks_full_compressed;
+        if (!params_.disable_dedup) {
+          const BlockId stored_id =
+              (ft.cf.strategy == BlockEntry::kFullRaw) ? ids[ft.k] : ft.cf.payload_id;
+          new_content_metas.emplace_back(
+              ids[ft.k],
+              ContentMeta{ps.locations[i], ft.cf.strategy, ft.elem_size, stored_id, sizes[ft.k]});
+        }
+      }
+      // Link intra-checkpoint duplicate Full blocks.
+      for (const auto& dup : dup_full_slots) {
+        const size_t k = dup.first;
+        const size_t first_k = full_tasks[dup.second].k;
+        const BlockEntry& src_be = entries[first_k];
+        if (src_be.strategy == BlockEntry::kFullShuffleZstd &&
+            elem_sizes[k] != elem_sizes[first_k]) {
+          // Cross-dtype duplicate of a shuffled compressed Full block: emit Ref so
+          // restore decodes via content_meta_[content_id] with the canonical elem_size.
+          entries[k].kind = BlockEntry::kRef;
+          entries[k].strategy = 0;
+          entries[k].payload_id = BlockId{};
+          entries[k].loc = BlockLocation{};
+          --result.delta.blocks_full_new;
+          --result.delta.strategy_counts[static_cast<size_t>(DeltaStrategy::kFull)];
+          ++result.blocks_dedup;
+        } else {
+          entries[k].strategy = src_be.strategy;
+          entries[k].payload_id = src_be.payload_id;
+          entries[k].loc = src_be.loc;
+          if (src_be.strategy != BlockEntry::kFullRaw) ++result.delta.blocks_full_compressed;
+        }
       }
     }
 
@@ -453,6 +697,7 @@ SaveResult Engine::save(const std::string& checkpoint_name,
     if (published) {
       // Rename succeeded. Keep its payloads until recovery can observe the
       // manifest that survived, and refuse further writes on this handle.
+      for (auto& kv : new_content_metas) content_meta_.emplace(kv.first, kv.second);
       write_requires_reopen_ = true;
     } else {
       if (checkpoint_added) manifest_.checkpoints.pop_back();
@@ -464,6 +709,7 @@ SaveResult Engine::save(const std::string& checkpoint_name,
     }
     throw;
   }
+  for (auto& kv : new_content_metas) content_meta_.emplace(kv.first, kv.second);
   store_.seal_segment();
   delta_store_.seal_segment();
 
@@ -531,12 +777,19 @@ const uint8_t* Engine::resolve_block(uint32_t cp_pos, const std::string& tensor_
 
   ++chain_walk;
   if (be.kind == BlockEntry::kFull) {
-    store_.get_block(be.content_id, be.loc, out);
+    ContentMeta cm;
+    cm.loc = be.loc;
+    cm.full_strategy = be.strategy;
+    cm.elem_size = float_elem_size(te->meta.dtype);
+    cm.payload_id = (be.strategy == BlockEntry::kFullRaw) ? be.content_id : be.payload_id;
+    cm.raw_size = be.raw_size;
+    decode_full_content(cm, be.content_id, out);
   } else if (be.kind == BlockEntry::kRef) {
-    const BlockLocation* loc = store_.find(be.content_id);
-    if (!loc)
-      throw std::runtime_error("resolve_block: Ref target missing from index: " + be.content_id.hex());
-    store_.get_block(be.content_id, *loc, out);
+    auto it = content_meta_.find(be.content_id);
+    if (it == content_meta_.end())
+      throw std::runtime_error("resolve_block: Ref target missing from content index: " +
+                               be.content_id.hex());
+    decode_full_content(it->second, be.content_id, out);
   } else {  // kDelta
     if (cp_pos == 0)
       throw std::runtime_error("resolve_block: delta at first checkpoint (corrupt manifest)");
@@ -642,6 +895,378 @@ std::vector<TensorBuffer> Engine::restore(uint64_t checkpoint_id) const {
     if (eptr) std::rethrow_exception(eptr);
   }
   return out;
+}
+
+CompactResult Engine::delete_checkpoints(const std::vector<uint64_t>& checkpoint_ids) {
+  std::lock_guard<std::mutex> lk(state_mu_);
+  if (write_requires_reopen_)
+    throw std::runtime_error(
+        "previous manifest publication has uncertain durability; reopen the store before deleting");
+  std::unordered_set<uint64_t> drop_ids(checkpoint_ids.begin(), checkpoint_ids.end());
+  return compact_with_drop_set_locked(drop_ids, false);
+}
+
+CompactResult Engine::retain_last(size_t keep_count) {
+  std::lock_guard<std::mutex> lk(state_mu_);
+  if (write_requires_reopen_)
+    throw std::runtime_error(
+        "previous manifest publication has uncertain durability; reopen the store before retaining");
+  std::unordered_set<uint64_t> drop_ids;
+  if (manifest_.checkpoints.size() > keep_count) {
+    const size_t n_drop = manifest_.checkpoints.size() - keep_count;
+    for (size_t i = 0; i < n_drop; ++i) drop_ids.insert(manifest_.checkpoints[i].id);
+  }
+  return compact_with_drop_set_locked(drop_ids, false);
+}
+
+CompactResult Engine::compact() {
+  std::lock_guard<std::mutex> lk(state_mu_);
+  if (write_requires_reopen_)
+    throw std::runtime_error(
+        "previous manifest publication has uncertain durability; reopen the store before compacting");
+  std::unordered_set<uint64_t> empty_drop;
+  return compact_with_drop_set_locked(empty_drop, true);
+}
+
+CompactResult Engine::compact_with_drop_set_locked(
+    const std::unordered_set<uint64_t>& drop_ids, bool force_rewrite) {
+  auto t0 = std::chrono::steady_clock::now();
+  CompactResult res;
+  res.checkpoints_before = manifest_.checkpoints.size();
+  res.bytes_before = store_.total_segment_bytes() + delta_store_.total_segment_bytes();
+
+  std::vector<size_t> kept_old_indices;
+  kept_old_indices.reserve(manifest_.checkpoints.size());
+  for (size_t i = 0; i < manifest_.checkpoints.size(); ++i) {
+    if (!drop_ids.count(manifest_.checkpoints[i].id)) kept_old_indices.push_back(i);
+  }
+  res.checkpoints_after = kept_old_indices.size();
+  res.checkpoints_deleted = res.checkpoints_before - res.checkpoints_after;
+
+  if (res.checkpoints_deleted == 0 && (!force_rewrite || (res.checkpoints_before == 0 && res.bytes_before == 0))) {
+    res.bytes_after = res.bytes_before;
+    res.bytes_reclaimed = 0;
+    res.elapsed_ms = ms_since(t0);
+    return res;
+  }
+
+  // Build compacted manifest + staged live payloads while leaving the old
+  // manifest and old segment files 100% untouched until atomic rename.
+  Manifest new_manifest;
+  new_manifest.block_size = manifest_.block_size;
+  new_manifest.seq = manifest_.seq + 1;
+  new_manifest.checkpoints.reserve(kept_old_indices.size());
+
+  struct BlockSlot {
+    size_t cp_idx = 0;
+    size_t tensor_idx = 0;
+    size_t block_idx = 0;
+    size_t payload_idx = 0;
+  };
+  std::vector<BlockId> new_c_ids;
+  std::vector<std::vector<uint8_t>> new_c_payloads;
+  std::vector<BlockSlot> c_slots;
+  std::unordered_map<BlockId, size_t, BlockIdHasher> live_content_idx;
+
+  std::vector<BlockId> new_d_ids;
+  std::vector<std::vector<uint8_t>> new_d_payloads;
+  std::vector<BlockSlot> d_slots;
+  std::unordered_map<BlockId, size_t, BlockIdHasher> live_delta_idx;
+
+  auto stage_full_raw = [&](size_t new_cp_idx, size_t ti, size_t bi,
+                            const BlockId& content_id, const std::vector<uint8_t>& raw,
+                            uint8_t elem_size, BlockEntry& dst) {
+    if (!params_.disable_dedup && live_content_idx.count(content_id)) {
+      dst.kind = BlockEntry::kRef;
+      dst.strategy = 0;
+      dst.content_id = content_id;
+      dst.loc = BlockLocation{};
+      dst.payload_id = BlockId{};
+      dst.base_id = BlockId{};
+      dst.chain_depth = 0;
+      dst.raw_size = raw.size();
+      ++res.blocks_dedup_ref;
+      return;
+    }
+    CompressedFull cf =
+        maybe_compress_full_block(raw.data(), raw.size(), content_id, elem_size, params_);
+    const size_t pidx = new_c_payloads.size();
+    if (cf.strategy == BlockEntry::kFullRaw) {
+      new_c_ids.push_back(content_id);
+      new_c_payloads.push_back(raw);
+      dst.strategy = BlockEntry::kFullRaw;
+      dst.payload_id = BlockId{};
+    } else {
+      new_c_ids.push_back(cf.payload_id);
+      new_c_payloads.push_back(std::move(cf.encoded));
+      dst.strategy = cf.strategy;
+      dst.payload_id = cf.payload_id;
+    }
+    dst.kind = BlockEntry::kFull;
+    dst.content_id = content_id;
+    dst.loc = BlockLocation{};
+    dst.base_id = BlockId{};
+    dst.chain_depth = 0;
+    dst.raw_size = raw.size();
+    c_slots.push_back({new_cp_idx, ti, bi, pidx});
+    if (!params_.disable_dedup) live_content_idx.emplace(content_id, pidx);
+    ++res.blocks_copied_full;
+  };
+
+  size_t prev_kept_old_idx = static_cast<size_t>(-1);
+  for (size_t new_cp_idx = 0; new_cp_idx < kept_old_indices.size(); ++new_cp_idx) {
+    const size_t old_idx = kept_old_indices[new_cp_idx];
+    const CheckpointEntry& old_cp = manifest_.checkpoints[old_idx];
+    const bool pred_preserved =
+        (new_cp_idx > 0 && old_idx > 0 && prev_kept_old_idx == old_idx - 1);
+
+    std::unordered_map<std::string, size_t> prev_new_tensor_map;
+    if (pred_preserved) {
+      const CheckpointEntry& prev_new_cp = new_manifest.checkpoints[new_cp_idx - 1];
+      for (size_t pti = 0; pti < prev_new_cp.tensors.size(); ++pti)
+        prev_new_tensor_map.emplace(prev_new_cp.tensors[pti].meta.name, pti);
+    }
+
+    CheckpointEntry next_cp;
+    next_cp.id = old_cp.id;
+    next_cp.created_unix_sec = old_cp.created_unix_sec;
+    next_cp.name = old_cp.name;
+    next_cp.tensors.resize(old_cp.tensors.size());
+
+    for (size_t ti = 0; ti < old_cp.tensors.size(); ++ti) {
+      const TensorEntry& old_te = old_cp.tensors[ti];
+      TensorEntry& new_te = next_cp.tensors[ti];
+      new_te.meta = old_te.meta;
+      new_te.blocks.resize(old_te.blocks.size());
+      const uint8_t elem_size = float_elem_size(old_te.meta.dtype);
+
+      const TensorEntry* prev_new_te = nullptr;
+      if (pred_preserved) {
+        auto pit = prev_new_tensor_map.find(old_te.meta.name);
+        if (pit != prev_new_tensor_map.end())
+          prev_new_te = &new_manifest.checkpoints[new_cp_idx - 1].tensors[pit->second];
+      }
+
+      for (size_t bi = 0; bi < old_te.blocks.size(); ++bi) {
+        const BlockEntry& ob = old_te.blocks[bi];
+        BlockEntry& nb = new_te.blocks[bi];
+
+        if (ob.kind == BlockEntry::kDelta) {
+          // Keep delta verbatim ONLY if its exact base checkpoint immediately
+          // precedes this checkpoint in the compacted manifest and chain depth
+          // remains within max_chain_depth.
+          bool can_keep_delta = false;
+          uint32_t next_chain = 1;
+          if (pred_preserved && prev_new_te && bi < prev_new_te->blocks.size()) {
+            const BlockEntry& prev_b = prev_new_te->blocks[bi];
+            next_chain = (prev_b.kind == BlockEntry::kDelta) ? prev_b.chain_depth + 1 : 1;
+            if (prev_b.content_id == ob.base_id && prev_b.raw_size == ob.raw_size &&
+                next_chain <= params_.max_chain_depth) {
+              can_keep_delta = true;
+            }
+          }
+
+          if (can_keep_delta) {
+            size_t d_idx = 0;
+            auto dit = live_delta_idx.find(ob.payload_id);
+            if (dit != live_delta_idx.end()) {
+              d_idx = dit->second;
+            } else {
+              std::vector<uint8_t> dpay;
+              delta_store_.get_block(ob.payload_id, ob.loc, dpay);
+              d_idx = new_d_payloads.size();
+              new_d_ids.push_back(ob.payload_id);
+              new_d_payloads.push_back(std::move(dpay));
+              live_delta_idx.emplace(ob.payload_id, d_idx);
+            }
+            nb = ob;
+            nb.loc = BlockLocation{};
+            nb.chain_depth = next_chain;
+            d_slots.push_back({new_cp_idx, ti, bi, d_idx});
+            ++res.blocks_copied_delta;
+          } else {
+            // Broken delta chain (deleted predecessor) or chain cap exceeded:
+            // materialize raw block against the untouched old store and rebase.
+            std::vector<uint8_t> raw;
+            uint32_t walk = 0;
+            resolve_block(static_cast<uint32_t>(old_idx), old_te.meta.name,
+                          static_cast<uint32_t>(bi), raw, walk);
+            stage_full_raw(new_cp_idx, ti, bi, ob.content_id, raw, elem_size, nb);
+            ++res.blocks_rebased;
+          }
+        } else {
+          // kFull or kRef
+          if (!params_.disable_dedup && live_content_idx.count(ob.content_id)) {
+            nb.kind = BlockEntry::kRef;
+            nb.strategy = 0;
+            nb.content_id = ob.content_id;
+            nb.loc = BlockLocation{};
+            nb.payload_id = BlockId{};
+            nb.base_id = BlockId{};
+            nb.chain_depth = 0;
+            nb.raw_size = ob.raw_size;
+            ++res.blocks_dedup_ref;
+            continue;
+          }
+
+          // Resolve canonical source ContentMeta.
+          ContentMeta cm;
+          if (ob.kind == BlockEntry::kFull) {
+            cm.loc = ob.loc;
+            cm.full_strategy = ob.strategy;
+            cm.elem_size = elem_size;
+            cm.payload_id = (ob.strategy == BlockEntry::kFullRaw) ? ob.content_id : ob.payload_id;
+            cm.raw_size = ob.raw_size;
+          } else {
+            auto cit = content_meta_.find(ob.content_id);
+            if (cit == content_meta_.end())
+              throw std::runtime_error("compact: Ref target missing from content index: " +
+                                       ob.content_id.hex());
+            cm = cit->second;
+          }
+
+          const bool can_copy_compressed_verbatim =
+              (cm.full_strategy == BlockEntry::kFullZstd) ||
+              (cm.full_strategy == BlockEntry::kFullShuffleZstd && cm.elem_size == elem_size);
+
+          if (can_copy_compressed_verbatim) {
+            std::vector<uint8_t> enc;
+            store_.get_block(cm.payload_id, cm.loc, enc);
+            const size_t pidx = new_c_payloads.size();
+            new_c_ids.push_back(cm.payload_id);
+            new_c_payloads.push_back(std::move(enc));
+            nb.kind = BlockEntry::kFull;
+            nb.strategy = cm.full_strategy;
+            nb.content_id = ob.content_id;
+            nb.loc = BlockLocation{};
+            nb.payload_id = cm.payload_id;
+            nb.base_id = BlockId{};
+            nb.chain_depth = 0;
+            nb.raw_size = ob.raw_size;
+            c_slots.push_back({new_cp_idx, ti, bi, pidx});
+            if (!params_.disable_dedup) live_content_idx.emplace(ob.content_id, pidx);
+            ++res.blocks_copied_full;
+          } else if (cm.full_strategy == BlockEntry::kFullRaw && !params_.compress_full) {
+            // Fast raw copy (verified by store_.get_block).
+            std::vector<uint8_t> raw;
+            store_.get_block(ob.content_id, cm.loc, raw);
+            const size_t pidx = new_c_payloads.size();
+            new_c_ids.push_back(ob.content_id);
+            new_c_payloads.push_back(std::move(raw));
+            nb.kind = BlockEntry::kFull;
+            nb.strategy = BlockEntry::kFullRaw;
+            nb.content_id = ob.content_id;
+            nb.loc = BlockLocation{};
+            nb.payload_id = BlockId{};
+            nb.base_id = BlockId{};
+            nb.chain_depth = 0;
+            nb.raw_size = ob.raw_size;
+            c_slots.push_back({new_cp_idx, ti, bi, pidx});
+            if (!params_.disable_dedup) live_content_idx.emplace(ob.content_id, pidx);
+            ++res.blocks_copied_full;
+          } else {
+            // Decode (e.g. cross-dtype Ref promotion or v2->v3 compress_full upgrade)
+            // and re-stage with canonical elem_size.
+            std::vector<uint8_t> raw;
+            decode_full_content(cm, ob.content_id, raw);
+            stage_full_raw(new_cp_idx, ti, bi, ob.content_id, raw, elem_size, nb);
+          }
+        }
+      }
+    }
+    new_manifest.checkpoints.push_back(std::move(next_cp));
+    prev_kept_old_idx = old_idx;
+  }
+
+  // Write compacted payloads ONLY to fresh segments (never mutating old segments).
+  store_.seal_segment();
+  delta_store_.seal_segment();
+
+  std::set<std::pair<uint32_t, uint64_t>> new_ref_content, new_ref_delta;
+  std::unordered_map<BlockId, BlockLocation, BlockIdHasher> new_store_index, new_delta_index;
+  bool published = false;
+  try {
+    if (!new_c_ids.empty()) {
+      std::vector<const uint8_t*> cpay;
+      std::vector<uint64_t> csz;
+      cpay.reserve(new_c_payloads.size());
+      csz.reserve(new_c_payloads.size());
+      for (const auto& p : new_c_payloads) {
+        cpay.push_back(p.data());
+        csz.push_back(p.size());
+      }
+      // dedup=false: compaction already deduplicated live payloads and must write
+      // them into the brand-new segment rather than referencing doomed old segments.
+      BlockStore::PutStats cps = store_.put_blocks(new_c_ids, cpay, csz, false, false);
+      for (const auto& slot : c_slots) {
+        BlockEntry& be = new_manifest.checkpoints[slot.cp_idx]
+                             .tensors[slot.tensor_idx]
+                             .blocks[slot.block_idx];
+        be.loc = cps.locations[slot.payload_idx];
+        new_ref_content.emplace(be.loc.segment_id, be.loc.offset);
+        if (!params_.disable_dedup) {
+          const BlockId stored_id =
+              (be.strategy == BlockEntry::kFullRaw) ? be.content_id : be.payload_id;
+          new_store_index.emplace(stored_id, be.loc);
+        }
+      }
+    }
+    if (!new_d_ids.empty()) {
+      std::vector<const uint8_t*> dpay;
+      std::vector<uint64_t> dsz;
+      dpay.reserve(new_d_payloads.size());
+      dsz.reserve(new_d_payloads.size());
+      for (const auto& p : new_d_payloads) {
+        dpay.push_back(p.data());
+        dsz.push_back(p.size());
+      }
+      BlockStore::PutStats dps = delta_store_.put_blocks(new_d_ids, dpay, dsz, false, false);
+      for (const auto& slot : d_slots) {
+        BlockEntry& be = new_manifest.checkpoints[slot.cp_idx]
+                             .tensors[slot.tensor_idx]
+                             .blocks[slot.block_idx];
+        be.loc = dps.locations[slot.payload_idx];
+        new_ref_delta.emplace(be.loc.segment_id, be.loc.offset);
+        new_delta_index.emplace(be.payload_id, be.loc);
+      }
+    }
+
+    new_manifest.next_segment_id = store_.segment_count();
+    new_manifest.next_delta_segment_id = delta_store_.segment_count();
+    new_manifest.commit(manifest_path(root_), &published);
+  } catch (...) {
+    if (published) {
+      manifest_ = std::move(new_manifest);
+      store_.replace_index(std::move(new_store_index));
+      delta_store_.replace_index(std::move(new_delta_index));
+      rebuild_content_meta_locked();
+      base_cache_.clear();
+      base_cache_bytes_ = 0;
+      write_requires_reopen_ = true;
+    } else {
+      store_.discard_current_segment();
+      delta_store_.discard_current_segment();
+    }
+    throw;
+  }
+
+  // Atomic rename succeeded: switch live state and reclaim 100% of dead old segments.
+  manifest_ = std::move(new_manifest);
+  store_.replace_index(std::move(new_store_index));
+  delta_store_.replace_index(std::move(new_delta_index));
+  store_.gc_unreferenced(new_ref_content);
+  delta_store_.gc_unreferenced(new_ref_delta);
+  store_.seal_segment();
+  delta_store_.seal_segment();
+  rebuild_content_meta_locked();
+  base_cache_.clear();
+  base_cache_bytes_ = 0;
+
+  res.bytes_after = store_.total_segment_bytes() + delta_store_.total_segment_bytes();
+  res.bytes_reclaimed =
+      res.bytes_before > res.bytes_after ? (res.bytes_before - res.bytes_after) : 0;
+  res.elapsed_ms = ms_since(t0);
+  return res;
 }
 
 }  // namespace td

@@ -9,6 +9,7 @@
 #include <iostream>
 #include <random>
 #include <string>
+#include <sys/stat.h>
 #include <vector>
 
 using namespace td;
@@ -41,7 +42,11 @@ bool bytes_equal(const TensorBuffer& b, const std::vector<uint8_t>& ref) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string root = argc > 1 ? argv[1] : "/data5/ddong/TensorDelta/data/td_demo_store";
+  struct stat st;
+  std::string default_root = (::stat("/data5/ddong/TensorDelta/data", &st) == 0 && S_ISDIR(st.st_mode))
+                                 ? "/data5/ddong/TensorDelta/data/td_demo_store"
+                                 : "/tmp/td_demo_store";
+  std::string root = argc > 1 ? argv[1] : default_root;
   const uint64_t block_size = 1 << 20;  // 1 MiB
 
   std::cout << "=== TensorDelta Phase 1 MVP demo ===\n";
