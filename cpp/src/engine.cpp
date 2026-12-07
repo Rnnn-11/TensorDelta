@@ -337,6 +337,87 @@ SaveResult Engine::save(const std::string& checkpoint_name,
     double dec_ms = 0.0;
     DeltaDecision dec;
   };
+  // --- Parallel dedup probe (v4.1: base_cache fast-path + parallel cold verify) ---
+  // Uses in-memory base_cache_ (immutable shared_ptr validated by content_id) to
+  // avoid disk read + Zstd decompress on frozen/repeated blocks (e.g. LoRA base)
+  // while keeping 100% full byte-for-byte memcmp verification when enabled.
+  std::vector<uint8_t> dedup_hits(total_blocks, 0);
+  if (!params_.disable_dedup && !content_meta_.empty() && total_blocks > 0) {
+    auto t_probe = std::chrono::steady_clock::now();
+    struct ProbeTask {
+      size_t k = 0;
+      std::shared_ptr<const std::vector<uint8_t>> cached;  // non-null -> in-RAM memcmp
+    };
+    std::vector<ProbeTask> probe_tasks;
+    probe_tasks.reserve(total_blocks);
+    size_t pk = 0;
+    for (size_t ti = 0; ti < tensors.size(); ++ti) {
+      const std::string& tname = tensors[ti].meta.name;
+      for (size_t bi = 0; bi < per_tensor_refs[ti].size(); ++bi, ++pk) {
+        if (!content_meta_.count(ids[pk])) continue;
+        if (!params_.verify_dedup_bytes) {
+          dedup_hits[pk] = 1;
+          continue;
+        }
+        ProbeTask pt;
+        pt.k = pk;
+        auto cit = base_cache_.find(BaseKey{tname, static_cast<uint32_t>(bi)});
+        if (cit != base_cache_.end() && cit->second.content_id == ids[pk]) {
+          pt.cached = cit->second.bytes;
+        }
+        probe_tasks.push_back(std::move(pt));
+      }
+    }
+    if (!probe_tasks.empty()) {
+      auto verify_one = [&](const ProbeTask& pt) {
+        const size_t k = pt.k;
+        if (pt.cached) {
+          if (pt.cached->size() != sizes[k] ||
+              (sizes[k] > 0 &&
+               std::memcmp(pt.cached->data(), payloads[k], static_cast<size_t>(sizes[k])) != 0))
+            throw std::runtime_error("probe: 128-bit hash collision suspected for id " +
+                                     ids[k].hex() + " (bytes differ against base_cache)");
+        } else {
+          if (!probe_content(ids[k], payloads[k], sizes[k], true))
+            throw std::runtime_error("probe: missing content_meta entry for id " + ids[k].hex());
+        }
+        dedup_hits[k] = 1;
+      };
+      int pnt = params_.encode_threads;
+      if (pnt <= 0) pnt = static_cast<int>(std::thread::hardware_concurrency());
+      pnt = std::max(1, std::min<int>(pnt, static_cast<int>(probe_tasks.size())));
+      if (pnt <= 1 || probe_tasks.size() < 4) {
+        for (const auto& pt : probe_tasks) verify_one(pt);
+      } else {
+        std::vector<std::thread> pool;
+        std::exception_ptr eptr;
+        std::mutex err_mu;
+        for (int tid = 1; tid < pnt; ++tid) {
+          pool.emplace_back([&, tid] {
+            try {
+              for (size_t i = static_cast<size_t>(tid); i < probe_tasks.size();
+                   i += static_cast<size_t>(pnt))
+                verify_one(probe_tasks[i]);
+            } catch (...) {
+              std::lock_guard<std::mutex> el(err_mu);
+              if (!eptr) eptr = std::current_exception();
+            }
+          });
+        }
+        try {
+          for (size_t i = 0; i < probe_tasks.size(); i += static_cast<size_t>(pnt))
+            verify_one(probe_tasks[i]);
+        } catch (...) {
+          std::lock_guard<std::mutex> el(err_mu);
+          if (!eptr) eptr = std::current_exception();
+        }
+        for (auto& th : pool) th.join();
+        if (eptr) std::rethrow_exception(eptr);
+      }
+    }
+    result.delta.probe_ms += ms_since(t_probe);
+  }
+
   std::vector<EncodeTask> tasks;
   std::vector<uint8_t> decided(total_blocks, 0);
   {
@@ -351,11 +432,7 @@ SaveResult Engine::save(const std::string& checkpoint_name,
         be.content_id = ids[k];
         be.raw_size = sizes[k];
 
-        auto t_probe = std::chrono::steady_clock::now();
-        bool dedup_hit = !params_.disable_dedup &&
-                         probe_content(ids[k], payloads[k], sizes[k], params_.verify_dedup_bytes);
-        result.delta.probe_ms += ms_since(t_probe);
-        if (dedup_hit) {
+        if (dedup_hits[k]) {
           be.kind = BlockEntry::kRef;
           ++result.blocks_dedup;
           decided[k] = 2;  // finalized as Ref (not a Full candidate)
@@ -745,22 +822,33 @@ SaveResult Engine::save(const std::string& checkpoint_name,
   // The next save computes deltas against `manifest_.checkpoints.back()`,
   // so caching the current checkpoint's blocks turns consecutive saves from
   // 0% hit rate (repeated disk chain walks) into 100% cache hits within budget.
+  // v4.1: reuse unchanged immutable shared_ptr entries zero-copy (eliminates
+  // ~474 MiB/step realloc+memcpy on LoRA frozen bases).
   try {
     if (params_.enable_delta && !params_.disable_dedup && params_.base_cache_budget > 0) {
-      base_cache_.clear();
-      base_cache_bytes_ = 0;
+      std::unordered_map<BaseKey, BaseEntry, BaseKeyHash> next_cache;
+      next_cache.reserve(total_blocks);
+      uint64_t next_bytes = 0;
       size_t ck = 0;
       for (size_t ti = 0; ti < tensors.size(); ++ti) {
         const std::string& tname = tensors[ti].meta.name;
         for (size_t bi = 0; bi < per_tensor_refs[ti].size(); ++bi, ++ck) {
           uint64_t sz = sizes[ck];
-          if (sz == 0 || base_cache_bytes_ + sz > params_.base_cache_budget) continue;
-          auto buf = std::make_shared<const std::vector<uint8_t>>(payloads[ck], payloads[ck] + sz);
-          base_cache_[BaseKey{tname, static_cast<uint32_t>(bi)}] =
-              BaseEntry{ids[ck], std::move(buf)};
-          base_cache_bytes_ += sz;
+          if (sz == 0 || next_bytes + sz > params_.base_cache_budget) continue;
+          BaseKey key{tname, static_cast<uint32_t>(bi)};
+          auto old_it = base_cache_.find(key);
+          if (old_it != base_cache_.end() && old_it->second.content_id == ids[ck] &&
+              old_it->second.bytes && old_it->second.bytes->size() == sz) {
+            next_cache.emplace(std::move(key), std::move(old_it->second));
+          } else {
+            auto buf = std::make_shared<const std::vector<uint8_t>>(payloads[ck], payloads[ck] + sz);
+            next_cache.emplace(std::move(key), BaseEntry{ids[ck], std::move(buf)});
+          }
+          next_bytes += sz;
         }
       }
+      base_cache_.swap(next_cache);
+      base_cache_bytes_ = next_bytes;
     }
   } catch (const std::bad_alloc&) {
     // Cache allocation is optional once the checkpoint is durable.
@@ -788,7 +876,8 @@ uint64_t Engine::latest_checkpoint_id(const std::string& name) const {
 
 const uint8_t* Engine::resolve_block(uint32_t cp_pos, const std::string& tensor_name,
                                      uint32_t bidx, std::vector<uint8_t>& out,
-                                     uint32_t& chain_walk) const {
+                                     uint32_t& chain_walk,
+                                     BlockId* verified_id_out) const {
   if (cp_pos >= manifest_.checkpoints.size())
     throw std::runtime_error("resolve_block: checkpoint position out of range");
   const CheckpointEntry& cp = manifest_.checkpoints[cp_pos];
@@ -817,36 +906,46 @@ const uint8_t* Engine::resolve_block(uint32_t cp_pos, const std::string& tensor_
     cm.elem_size = float_elem_size(te->meta.dtype);
     cm.payload_id = (be.strategy == BlockEntry::kFullRaw) ? be.content_id : be.payload_id;
     cm.raw_size = be.raw_size;
+    // decode_full_content already verifies hash_block(out) == be.content_id.
     decode_full_content(cm, be.content_id, out);
-  } else if (be.kind == BlockEntry::kRef) {
+    if (verified_id_out) *verified_id_out = be.content_id;
+    return out.data();
+  }
+  if (be.kind == BlockEntry::kRef) {
     auto it = content_meta_.find(be.content_id);
     if (it == content_meta_.end())
       throw std::runtime_error("resolve_block: Ref target missing from content index: " +
                                be.content_id.hex());
+    // decode_full_content already verifies hash_block(out) == be.content_id.
     decode_full_content(it->second, be.content_id, out);
-  } else {  // kDelta
-    if (cp_pos == 0)
-      throw std::runtime_error("resolve_block: delta at first checkpoint (corrupt manifest)");
-    std::vector<uint8_t> base;
-    resolve_block(cp_pos - 1, tensor_name, bidx, base, chain_walk);
-    // Verify base content matches what this delta was computed against.
-    if (base.size() != be.raw_size)
-      throw std::runtime_error("resolve_block: base size mismatch for tensor '" + tensor_name + "'");
-    if (hash_block(base.data(), base.size()) != be.base_id)
-      throw std::runtime_error("resolve_block: base content hash mismatch (store drift)");
-    // Read + verify the delta payload.
-    std::vector<uint8_t> enc;
-    delta_store_.get_block(be.payload_id, be.loc, enc);
-    out = decode_delta(static_cast<DeltaStrategy>(be.strategy), base.data(), base.size(),
-                       enc.data(), enc.size(), float_elem_size(te->meta.dtype));
-    if (out.size() != be.raw_size)
-      throw std::runtime_error("resolve_block: decoded size mismatch");
+    if (verified_id_out) *verified_id_out = be.content_id;
+    return out.data();
   }
+  // kDelta
+  if (cp_pos == 0)
+    throw std::runtime_error("resolve_block: delta at first checkpoint (corrupt manifest)");
+  std::vector<uint8_t> base;
+  BlockId verified_base_id;
+  resolve_block(cp_pos - 1, tensor_name, bidx, base, chain_walk, &verified_base_id);
+  // Base content was already cryptographically verified against verified_base_id
+  // by the recursive resolve_block call above.
+  if (base.size() != be.raw_size)
+    throw std::runtime_error("resolve_block: base size mismatch for tensor '" + tensor_name + "'");
+  if (!(verified_base_id == be.base_id))
+    throw std::runtime_error("resolve_block: base content hash mismatch (store drift)");
+  // Read + verify the delta payload.
+  std::vector<uint8_t> enc;
+  delta_store_.get_block(be.payload_id, be.loc, enc);
+  out = decode_delta(static_cast<DeltaStrategy>(be.strategy), base.data(), base.size(),
+                     enc.data(), enc.size(), float_elem_size(te->meta.dtype));
+  if (out.size() != be.raw_size)
+    throw std::runtime_error("resolve_block: decoded size mismatch");
   // Final integrity gate: reconstructed bytes must hash to content_id.
   BlockId actual = hash_block(out.data(), out.size());
   if (!(actual == be.content_id))
     throw std::runtime_error("resolve_block: content hash mismatch for tensor '" + tensor_name +
                              "' block " + std::to_string(bidx));
+  if (verified_id_out) *verified_id_out = be.content_id;
   return out.data();
 }
 

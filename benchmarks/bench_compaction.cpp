@@ -341,6 +341,61 @@ int main(int argc, char** argv) {
     clean_dir(dir);
   }
 
+  // Bench E: LoRA-style frozen compressed base (64 MiB frozen + 2 MiB adapter):
+  // verifies v4.1 base_cache fast-path probe + zero-copy base_cache reuse.
+  std::cout << "\n--- Bench E: LoRA Frozen Compressed Base Probe & Cache Reuse (64 MiB frozen + 2 MiB adapter) ---\n";
+  {
+    const size_t n_frozen = 16 * 1024 * 1024;  // 64 MiB fp32
+    const size_t n_adap = 512 * 1024;          // 2 MiB fp32
+    auto frozen = gen_fp32(n_frozen, 9001, 0.02f);
+    auto adap = gen_fp32(n_adap, 9002, 0.01f);
+    std::string dir = base_root + "/lora_probe_v41";
+    clean_dir(dir);
+    EngineParams p;
+    p.block_size = 1 << 20;
+    p.enable_delta = true;
+    p.predict_mode = true;
+    p.compress_full = true;
+    p.verify_dedup_bytes = true;
+    p.encode_threads = 8;
+    p.restore_threads = 8;
+    {
+      Engine e(dir, p);
+      e.save("v0", {make_t("base.w", "float32", {int64_t(n_frozen)}, frozen),
+                    make_t("lora.a", "float32", {int64_t(n_adap)}, adap)});
+      double warm_wall = 0.0, warm_probe = 0.0;
+      for (int step = 1; step <= 5; ++step) {
+        drift_fp32(adap, 9100 + step, 5e-4f);
+        auto tw = std::chrono::steady_clock::now();
+        SaveResult sr = e.save("v" + std::to_string(step),
+                               {make_t("base.w", "float32", {int64_t(n_frozen)}, frozen),
+                                make_t("lora.a", "float32", {int64_t(n_adap)}, adap)});
+        warm_wall += ms_since(tw);
+        warm_probe += sr.delta.probe_ms;
+      }
+      std::cout << "[LoRA Probe] warm_5step_avg: save_wall=" << (warm_wall / 5.0)
+                << " ms | probe_ms=" << (warm_probe / 5.0) << " ms (64 MiB frozen Ref, verify=ON)\n";
+    }
+    // Cold reopen: base_cache empty -> parallel cold compressed probe.
+    {
+      Engine e(dir, p);
+      drift_fp32(adap, 9200, 5e-4f);
+      auto tc = std::chrono::steady_clock::now();
+      SaveResult sr = e.save("v6_cold",
+                             {make_t("base.w", "float32", {int64_t(n_frozen)}, frozen),
+                              make_t("lora.a", "float32", {int64_t(n_adap)}, adap)});
+      double cold_wall = ms_since(tc);
+      auto rb = e.restore(sr.checkpoint_id);
+      if (!verify_bytes(rb[0], frozen) || !verify_bytes(rb[1], adap)) {
+        std::cerr << "LORA PROBE VERIFY FAILED!\n";
+        return 1;
+      }
+      std::cout << "[LoRA Probe] cold_reopen:    save_wall=" << cold_wall
+                << " ms | probe_ms=" << sr.delta.probe_ms << " ms | PASS\n";
+    }
+    clean_dir(dir);
+  }
+
   std::cout << "\nBENCH_COMPACTION_OK\n";
   return 0;
 }

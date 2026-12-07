@@ -258,6 +258,55 @@ static void test_coalesced_write_intra_batch_dedup() {
   CHECK(out == b1);
 }
 
+static void test_warm_and_cold_parallel_probe_on_compressed_full() {
+  std::string root = fresh_root("probe_v41");
+  std::mt19937 rng(4242);
+  std::normal_distribution<float> dist(0.0f, 0.02f);
+  const size_t nfloats = 512 * 1024;  // 2 MiB frozen (8 blocks of 256 KiB)
+  std::vector<uint8_t> frozen(nfloats * 4), adap(64 * 1024 * 4);
+  for (size_t i = 0; i < nfloats; ++i) {
+    float x = dist(rng);
+    std::memcpy(&frozen[i * 4], &x, 4);
+  }
+  for (size_t i = 0; i < 64 * 1024; ++i) {
+    float x = dist(rng);
+    std::memcpy(&adap[i * 4], &x, 4);
+  }
+
+  EngineParams p;
+  p.block_size = 256 * 1024;
+  p.enable_delta = true;
+  p.predict_mode = true;
+  p.compress_full = true;
+  p.verify_dedup_bytes = true;
+  p.encode_threads = 4;
+  p.restore_threads = 4;
+
+  {
+    Engine e(root, p);
+    e.save("v0", {make_tensor("frozen", "float32", {int64_t(nfloats)}, frozen),
+                  make_tensor("adap", "float32", {64 * 1024}, adap)});
+    // Warm save: hits base_cache_ in-memory parallel probe + zero-copy cache reuse.
+    adap[100] ^= 0x01;
+    SaveResult r1 = e.save("v1", {make_tensor("frozen", "float32", {int64_t(nfloats)}, frozen),
+                                  make_tensor("adap", "float32", {64 * 1024}, adap)});
+    CHECK_EQ(r1.blocks_dedup, uint64_t(8));
+    CHECK_EQ(r1.delta.blocks_delta, uint64_t(1));
+  }
+  {
+    // Cold reopen: empty base_cache_ -> parallel cold disk+decompress probe.
+    Engine e(root, p);
+    adap[200] ^= 0x02;
+    SaveResult r2 = e.save("v2", {make_tensor("frozen", "float32", {int64_t(nfloats)}, frozen),
+                                  make_tensor("adap", "float32", {64 * 1024}, adap)});
+    CHECK_EQ(r2.blocks_dedup, uint64_t(8));
+    CHECK_EQ(r2.delta.blocks_delta, uint64_t(1));
+    auto got = e.restore(r2.checkpoint_id);
+    CHECK(bytes_equal(got[0], frozen));
+    CHECK(bytes_equal(got[1], adap));
+  }
+}
+
 int main() {
   int rc = 0;
   rc |= run_suite("test_ordsub", [] {
@@ -265,6 +314,7 @@ int main() {
     test_fp32_fp64_special_patterns_and_tails();
     test_bf16_fp32_beats_xor_and_engine_e2e();
     test_coalesced_write_intra_batch_dedup();
+    test_warm_and_cold_parallel_probe_on_compressed_full();
   });
   return rc;
 }
