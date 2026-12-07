@@ -1,0 +1,58 @@
+=== TensorDelta v4 — 4090 Server Verification & Benchmark Summary ===
+Branch: feat/v4-ordsub-io-nccl (base commit b427e43)
+Hardware: 8x RTX 4090 server (shared host; all 8 GPUs had 8.2-18.4 GiB free)
+
+--- 1. Unit Tests (ALL PASS) ---
+- C++ unit tests: 16/16 PASS
+  * td_test_ordsub: PASS (45 checks)
+  * td_test_eintr: PASS (183 checks, 26144 signal interruptions)
+  * td_test_full_compress: PASS (39 checks)
+  * td_test_compaction: PASS (84 checks)
+  * td_test_longrun_memory: PASS (12190 checks)
+- Python SDK tests: 3/3 PASS (test_basic.py, test_integrity.py, test_v3_features.py)
+
+--- 2. Bench Compaction & Hot-Path / BF16 Ablation (results/bench_compaction_v4_epyc.txt) ---
+- v3_compress_full_retain5: final=50.66 MiB (10.55% of 480 MiB), peak=98.55 MiB,
+  later_avg=62.73 ms, restore_avg=13.19 ms, verified=5 ckpts PASS.
+- HotPath (32 MiB, cold base_cache=0):
+  threads=8 cold_delta_wall=100.34 ms (encode_wall=22.93 ms, 6.69x vs 1-thread 153.32 ms),
+  rebase_wall=110.87 ms (base_misses=0, encode_wall=0.00 ms).
+- FP32: forced_ordsub_shuffle_zstd delta=22.15 MiB (69.20%), encode_wall=12.51 ms
+  vs forced_xor_shuffle_zstd delta=22.98 MiB (71.82%), encode_wall=13.22 ms.
+- BF16 (32 MiB):
+  v2_xor_shuffle_zstd:    v0=32.00 MiB, delta=13.97 MiB (43.65%), encode_wall=15.54 ms
+  v4_ordsub_shuffle_zstd: v0=32.00 MiB, delta=12.30 MiB (38.43%, -11.96%), encode_wall=12.28 ms (1.27x)
+  v4_predict_fullcomp:    v0=22.43 MiB (-29.9%), delta=12.30 MiB (38.43%)
+
+--- 3. Exp 10: 4090 BF16 LLM (results/exp_llm_4090_v4.csv) ---
+scenario,size,mode,num_ckpts,logical_mib,stored_mib,ratio_pct,mean_save_ms,mean_stall_ms,cold_restore_ms,verify
+full_bf16,small,td_v2_sync,6,4611.57,2487.08,53.93,5804.6,5804.6,1235.68,BYTE-EXACT
+full_bf16,small,td_v4_sync,6,4611.57,2021.4,43.83,4537.37,4537.37,2134.04,BYTE-EXACT
+lora_bf16,small,td_v2_sync,6,1567.57,277.75,17.72,488.62,488.62,236.1,BYTE-EXACT
+lora_bf16,small,td_v4_sync,6,1567.57,195.51,12.47,734.01,734.01,317.56,BYTE-EXACT
+
+--- 4. Exp 12: B6b_sub_shuffle_zstd & B9_v4_ordsub_fullcomp (results/exp12/) ---
+Space (all byte_verified: PASS):
+- full_s17: B6b=36.11% (21.05 GB, restore 2.91s), B9=37.33% (20.65 GB, restore 3.41s)
+- lora_s17/s23/s42: B6b=95.34% (~614.8 MB), B9=95.91% (~539.5 MB)
+Speed (full_s17, 3 reps P50):
+- B6b_sub_shuffle_zstd: encode_wall=534.58 ms (vs v3 B6 1116.49 ms, 2.09x), later_save=13822.98 ms, restore_latest=3205.65 ms, cpu_s=155.34 s
+- B9_v4_ordsub_fullcomp: encode_wall=995.20 ms (vs v3 B8 1694.49 ms, 1.70x), later_save=12183.36 ms (vs 14068.16 ms), wall_s=254.54 s (vs 295.55 s), restore_latest=3098.68 ms (vs 5165.63 ms, 1.67x), cpu_s=229.64 s
+
+--- 5. Exp 11: Full 8-GPU Flat 64 MiB NCCL Broadcast Resume & Compare ---
+Note: Run on all 8 RTX 4090s against full_train_ref (concurrent background GPU workloads active at ~70-100% util on shared host).
+v2 8-GPU Gloo baseline: 107.6 s -> v4 8-GPU flat-bucket 64 MiB NCCL: 19.65 s (5.47x speedup, 23 buckets).
+
+[data/gpt2_ddp/full_resume_nccl_v4/restart_checks_rank0.jsonl]
+{"event": "td_load_ms", "ms": 31260.27382700704}
+{"event": "broadcast_ms", "ms": 19654.821181902662, "transport": "nccl_flat_bucket_64m", "n_buckets": 23}
+{"event": "common_state_verify", "ok": true, "why": "all tensors bit-equal (dtype/shape/bytes)", "digest": "08b68eca963165d0", "digest_match": true}
+{"event": "optimizer_state_verify", "ok": true}
+{"event": "rng_restored", "cuda_rng_sha": "dad0e1829b82", "cpu_rng_sha": "2ec21778d7ec"}
+{"event": "next_seqs_check", "got": [1069, 8223], "want": [1069, 8223], "ok": true}
+{"event": "first_update_ms", "ms": 2765.11866110377}
+
+[compare output (8-GPU full_train_ref vs full_resume_nccl_v4)]
+continuation: seqs/LR exact | max |dLoss| = 0.000e+00 | final state: loss-bitwise but final state exceeds 1 ULP; true-ULP stats: max_ulp=8192, 61227 elems > 1 ULP, max_abs=1.49e-08
+STRICT (bitwise) continuation: FAIL | EQUIVALENT (bitwise-loss + final state <=1 ULP): FAIL loss-bitwise but final state exceeds 1 ULP; true-ULP stats: max_ulp=8192, 61227 elems > 1 ULP, max_abs=1.49e-08
+ACCEPTANCE (loss_abs): PASS
