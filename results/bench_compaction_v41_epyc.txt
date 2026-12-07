@@ -1,0 +1,24 @@
+=== TensorDelta v3 Benchmark Suite ===
+
+--- Bench A & B: 30-version Training Stream (16 MiB/ckpt, 480 MiB logical) ---
+[Stream] v2_adaptive_no_gc          | v0=16.00 MiB (61.58 ms) | final=293.13 MiB (61.07% of 480 MiB) | peak=293.13 MiB | later_avg=50.11 ms | restore_avg=13.74 ms | verified=30 ckpts PASS
+[Stream] v3_compress_full_no_gc     | v0=13.01 MiB (57.96 ms) | final=284.74 MiB (59.32% of 480 MiB) | peak=284.74 MiB | later_avg=51.28 ms | restore_avg=14.89 ms | verified=30 ckpts PASS
+[Stream] v3_compress_full_retain5   | v0=13.01 MiB (59.81 ms) | final=50.66 MiB (10.55% of 480 MiB) | peak=98.55 MiB | later_avg=52.31 ms | restore_avg=8.62 ms | compact=5x (avg 304.28 ms, reclaimed 234.06 MiB) | verified=5 ckpts PASS
+
+--- Bench C: Hot-Path Verification (32 MiB ckpt, cold base_cache=0) ---
+[HotPath] threads=1 | cold_delta_wall=184.31 ms (base_misses=32, encode_wall=101.00 ms) | rebase_wall=116.32 ms (base_misses=0, encode_wall=0.00 ms, full=32)
+[HotPath] threads=8 | cold_delta_wall=98.75 ms (base_misses=32, encode_wall=17.02 ms) | rebase_wall=113.69 ms (base_misses=0, encode_wall=0.00 ms, full=32)
+[Strategy FP32] mode=adaptive_v4                | save_wall=134.18 ms | encode_wall=36.55 ms | delta=22.15 MiB (69.20%)
+[Strategy FP32] mode=forced_xor_shuffle_zstd    | save_wall=110.02 ms | encode_wall=13.18 ms | delta=22.98 MiB (71.82%)
+[Strategy FP32] mode=forced_ordsub_shuffle_zstd | save_wall=97.62 ms | encode_wall=7.75 ms | delta=22.15 MiB (69.20%)
+
+--- Bench D: BF16 Lossless Delta Ablation (32 MiB BF16, lr-like drift) ---
+[Strategy BF16] mode=v2_xor_shuffle_zstd      | v0=32.00 MiB | delta=13.97 MiB (43.65%) | save_wall=77.20 ms | encode_wall=14.60 ms | PASS
+[Strategy BF16] mode=v4_ordsub_shuffle_zstd   | v0=32.00 MiB | delta=12.30 MiB (38.43%) | save_wall=66.74 ms | encode_wall=10.29 ms | PASS
+[Strategy BF16] mode=v4_predict_fullcomp      | v0=22.43 MiB | delta=12.30 MiB (38.43%) | save_wall=76.89 ms | encode_wall=21.43 ms | PASS
+
+--- Bench E: LoRA Frozen Compressed Base Probe & Cache Reuse (64 MiB frozen + 2 MiB adapter) ---
+[LoRA Probe] warm_5step_avg: save_wall=17.12 ms | probe_ms=2.98 ms (64 MiB frozen Ref, verify=ON)
+[LoRA Probe] cold_reopen:    save_wall=54.03 ms | probe_ms=8.95 ms | PASS
+
+BENCH_COMPACTION_OK

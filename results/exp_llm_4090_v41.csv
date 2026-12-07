@@ -1,0 +1,7 @@
+scenario,size,mode,num_ckpts,logical_mib,stored_mib,ratio_pct,mean_save_ms,mean_stall_ms,cold_restore_ms,verify
+full_bf16,small,td_v2_sync,6,4611.57,2487.08,53.93,5623.5,5623.5,1374.33,BYTE-EXACT
+full_bf16,small,td_v2_async,6,4611.57,2487.08,53.93,4780.66,6301.05,1644.72,BYTE-EXACT
+full_bf16,small,td_v4_sync,6,4611.57,2021.4,43.83,5130.85,5130.85,1231.9,BYTE-EXACT
+lora_bf16,small,td_v2_sync,6,1567.57,277.75,17.72,421.4,421.4,575.44,BYTE-EXACT
+lora_bf16,small,td_v2_async,6,1567.57,277.75,17.72,539.41,979.04,174.0,BYTE-EXACT
+lora_bf16,small,td_v4_sync,6,1567.57,195.51,12.47,898.22,898.22,240.2,BYTE-EXACT
