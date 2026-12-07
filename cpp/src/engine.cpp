@@ -88,7 +88,9 @@ struct Engine::StoreLock {
   explicit StoreLock(const std::string& root) : directory(-1) {
     if (root.empty()) throw std::invalid_argument("store directory must not be empty");
     ensure_store_directory(std::filesystem::absolute(root));
-    directory.fd = ::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    do {
+      directory.fd = ::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    } while (directory.fd < 0 && errno == EINTR);
     if (directory.fd < 0) file_io::throw_errno("open store directory " + root, errno);
     while (::flock(directory.fd, LOCK_EX | LOCK_NB) != 0) {
       if (errno != EINTR) file_io::throw_errno("acquire exclusive store lock " + root, errno);

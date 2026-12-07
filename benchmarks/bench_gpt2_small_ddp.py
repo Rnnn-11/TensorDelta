@@ -605,7 +605,9 @@ def cmd_resume(args):
     if rank == 0:
         meta_list = []
         for k in sorted(payload[0].keys()):
-            arr = np.ascontiguousarray(payload[0][k])
+            # Use np.asarray(..., order="C") instead of np.ascontiguousarray so
+            # 0-D scalar tensors (e.g. AdamW opt::*::step) preserve shape=().
+            arr = np.asarray(payload[0][k], order="C")
             meta_list.append((k, list(arr.shape), str(arr.dtype)))
         manifest_box[0] = meta_list
     dist.broadcast_object_list(manifest_box, src=0, group=cpu_pg)
@@ -618,7 +620,7 @@ def cmd_resume(args):
         if np_dt == np.uint16:
             if rank == 0:
                 t_cpu = torch.from_numpy(
-                    np.ascontiguousarray(payload[0][k]).view(np.int16)
+                    np.asarray(payload[0][k], order="C").view(np.int16)
                 )
                 gpu_buf = t_cpu.to(device=device, non_blocking=True)
             else:
@@ -628,7 +630,7 @@ def cmd_resume(args):
         else:
             t_dt = getattr(torch, np_dt_str)
             if rank == 0:
-                t_cpu = torch.from_numpy(np.ascontiguousarray(payload[0][k]))
+                t_cpu = torch.from_numpy(np.asarray(payload[0][k], order="C"))
                 gpu_buf = t_cpu.to(device=device, non_blocking=True)
             else:
                 gpu_buf = torch.empty(shape, dtype=t_dt, device=device)
@@ -750,7 +752,8 @@ def compare_resume(args):
     run = RUN_ROOT / args.run_dir
     worst = 0.0
     seq_lr_ok = True
-    for rank in range(8):
+    n_ranks = len(list(run.glob("trajectory_rank*.jsonl"))) or 8
+    for rank in range(n_ranks):
         ref_t = {json.loads(l)["step"]: json.loads(l)
                  for l in open(ref / f"trajectory_rank{rank}.jsonl")}
         new_t = {json.loads(l)["step"]: json.loads(l)

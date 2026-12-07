@@ -24,7 +24,8 @@ def test_compress_full_python_sdk():
             _, st_raw = s_raw.save_tensors_stats({"w": w0, "m": m0, "f": frozen}, "v0")
         with Store(d_cmp, block_size=256 * 1024, compress_full=True, encode_threads=4) as s_cmp:
             cid, st_cmp = s_cmp.save_tensors_stats({"w": w0, "m": m0, "f": frozen}, "v0")
-            assert st_cmp["content_bytes"] < st_raw["content_bytes"] * 0.85, (st_cmp, st_raw)
+            # Pure Gaussian FP32 has 3 high-entropy mantissa bytes (~86-88% lossless bound).
+            assert st_cmp["content_bytes"] < st_raw["content_bytes"] * 0.90, (st_cmp, st_raw)
         # Reopen with default v2 settings (compress_full=False) -> bit-exact restore!
         with Store(d_cmp, block_size=256 * 1024, compress_full=False) as s_reopen:
             got = s_reopen.load_tensors(cid)
