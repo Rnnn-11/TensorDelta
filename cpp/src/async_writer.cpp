@@ -1,8 +1,10 @@
 // TensorDelta - async_writer.cpp
 #include "async_writer.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <exception>
 #include <stdexcept>
 
 namespace td {
@@ -89,18 +91,83 @@ AsyncWriter::Handle AsyncWriter::stage(const std::string& name,
   // Deep-copy payloads OUTSIDE the lock: after stage() returns, the training
   // thread is free to mutate its tensors; before it returns (while blocked),
   // it must NOT read the caller's buffers.
+  // v4.1: uses single-pass assign() (avoids redundant zero-fill before memcpy)
+  // and parallelizes large checkpoint copies (>= 16 MiB) across worker threads.
   try {
-    job->buffers.reserve(tensors.size());
+    uint64_t total_bytes = 0;
     for (const auto& t : tensors) {
-      TensorBuffer b;
-      b.meta = t.meta;
-      if (t.meta.nbytes > 0) {
-        if (t.data == nullptr)
-          throw std::invalid_argument("stage: tensor '" + t.meta.name + "' has null data");
-        b.bytes.resize(static_cast<size_t>(t.meta.nbytes));
-        std::memcpy(b.bytes.data(), t.data, static_cast<size_t>(t.meta.nbytes));
+      if (t.meta.nbytes > 0 && t.data == nullptr)
+        throw std::invalid_argument("stage: tensor '" + t.meta.name + "' has null data");
+      if (total_bytes <= UINT64_MAX - t.meta.nbytes) total_bytes += t.meta.nbytes;
+      else total_bytes = UINT64_MAX;
+    }
+
+    job->buffers.resize(tensors.size());
+    for (size_t i = 0; i < tensors.size(); ++i) job->buffers[i].meta = tensors[i].meta;
+
+    constexpr uint64_t kParallelCopyMinBytes = 16ull << 20;
+    unsigned hw = std::thread::hardware_concurrency();
+    int copy_nt = static_cast<int>(std::min<unsigned>(hw > 0 ? hw : 1u, 8u));
+
+    if (total_bytes < kParallelCopyMinBytes || copy_nt <= 1 || tensors.empty()) {
+      for (size_t i = 0; i < tensors.size(); ++i) {
+        const auto& t = tensors[i];
+        if (t.meta.nbytes > 0)
+          job->buffers[i].bytes.assign(t.data, t.data + static_cast<size_t>(t.meta.nbytes));
       }
-      job->buffers.push_back(std::move(b));
+    } else if (tensors.size() >= 4) {
+      // Multi-tensor checkpoint (e.g. LLM state_dict): work-steal whole tensors.
+      std::atomic<size_t> next_ti{0};
+      std::exception_ptr eptr;
+      std::mutex err_mu;
+      auto worker = [&]() {
+        try {
+          for (;;) {
+            size_t i = next_ti.fetch_add(1, std::memory_order_relaxed);
+            if (i >= tensors.size()) break;
+            const auto& t = tensors[i];
+            if (t.meta.nbytes > 0)
+              job->buffers[i].bytes.assign(t.data, t.data + static_cast<size_t>(t.meta.nbytes));
+          }
+        } catch (...) {
+          std::lock_guard<std::mutex> el(err_mu);
+          if (!eptr) eptr = std::current_exception();
+        }
+      };
+      int nworkers = std::min<int>(copy_nt, static_cast<int>(tensors.size()));
+      std::vector<std::thread> pool;
+      pool.reserve(static_cast<size_t>(nworkers - 1));
+      for (int tid = 1; tid < nworkers; ++tid) pool.emplace_back(worker);
+      worker();
+      for (auto& th : pool) th.join();
+      if (eptr) std::rethrow_exception(eptr);
+    } else {
+      // Few huge tensors (e.g. single 128 MiB tensor): split memcpy across threads.
+      for (size_t i = 0; i < tensors.size(); ++i) {
+        const auto& t = tensors[i];
+        if (t.meta.nbytes == 0) continue;
+        const size_t n = static_cast<size_t>(t.meta.nbytes);
+        if (n < kParallelCopyMinBytes) {
+          job->buffers[i].bytes.assign(t.data, t.data + n);
+          continue;
+        }
+        job->buffers[i].bytes.resize(n);
+        uint8_t* dst = job->buffers[i].bytes.data();
+        const uint8_t* src = t.data;
+        const size_t chunk = (n + static_cast<size_t>(copy_nt) - 1) / static_cast<size_t>(copy_nt);
+        std::vector<std::thread> pool;
+        pool.reserve(static_cast<size_t>(copy_nt - 1));
+        for (int tid = 1; tid < copy_nt; ++tid) {
+          const size_t begin = static_cast<size_t>(tid) * chunk;
+          if (begin >= n) break;
+          const size_t len = std::min(chunk, n - begin);
+          pool.emplace_back([dst, src, begin, len]() {
+            std::memcpy(dst + begin, src + begin, len);
+          });
+        }
+        std::memcpy(dst, src, std::min(chunk, n));
+        for (auto& th : pool) th.join();
+      }
     }
   } catch (...) {
     // Release the reserved slot: this job will never reach the queue.

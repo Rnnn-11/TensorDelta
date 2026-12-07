@@ -139,9 +139,12 @@ class Engine {
  private:
   // Reconstruct the raw bytes of one block of `tensor_name` at manifest
   // position `cp_pos`, block index `bidx`. Memoized across the chain walk.
+  // If verified_id_out is non-null, receives the block's verified content_id
+  // so callers avoid redundant XXH3-128 re-hashing of intermediate chain bases.
   const uint8_t* resolve_block(uint32_t cp_pos, const std::string& tensor_name,
                                uint32_t bidx, std::vector<uint8_t>& out,
-                               uint32_t& chain_walk) const;
+                               uint32_t& chain_walk,
+                               BlockId* verified_id_out = nullptr) const;
 
   // Materialized-base cache: (tensor, bidx) -> bytes of the block whose
   // content_id matches. Entries are validated against content_id on lookup,
