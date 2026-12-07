@@ -117,10 +117,76 @@ def test_distributed_rank_store_offline():
             r1.close()
 
 
+def test_v4_ordsub_and_flat_bucket_packing():
+    """Verify v4 force_strategy=6 (OrdSub+ZigZag) + 64MiB flat-bucket pack/unpack
+    including 0-D scalar tensors and empty arrays."""
+    rng = np.random.default_rng(2027)
+    w0 = rng.normal(0.0, 0.02, size=(512, 512)).astype(np.float32)
+    w1 = (w0 + rng.normal(0.0, 5e-4, size=w0.shape)).astype(np.float32)
+    step0 = np.asarray(1.0, dtype=np.float32)  # 0-D scalar!
+    step1 = np.asarray(2.0, dtype=np.float32)
+    empty = np.empty((0, 4), dtype=np.float32)
+
+    with tempfile.TemporaryDirectory() as d_xor, tempfile.TemporaryDirectory() as d_sub:
+        with Store(d_xor, block_size=256 * 1024, force_strategy=5, encode_threads=4) as s_xor:
+            s_xor.save_tensors({"w": w0, "step": step0}, "v0")
+            _, st_xor = s_xor.save_tensors_stats({"w": w1, "step": step1}, "v1")
+        with Store(d_sub, block_size=256 * 1024, force_strategy=6, compress_full=True, encode_threads=4) as s_sub:
+            s_sub.save_tensors({"w": w0, "step": step0}, "v0")
+            cid, st_sub = s_sub.save_tensors_stats({"w": w1, "step": step1}, "v1")
+            assert st_sub["delta_bytes"] < st_xor["delta_bytes"], (st_sub, st_xor)
+            got = s_sub.load_tensors(cid)
+            assert got["w"].tobytes() == w1.tobytes()
+            assert got["step"].shape == () and float(got["step"]) == 2.0
+
+    # Round-trip test for Exp 11 flat-bucket uint8 pack/unpack logic (small 512 KiB bucket).
+    sample = {
+        "w": w1,
+        "step": step1,
+        "bf": rng.integers(0, 65536, size=(256, 256), dtype=np.uint16),
+        "empty": empty,
+    }
+    bucket_bytes = 512 * 1024
+    meta = [(k, tuple(np.asarray(v, order="C").shape), str(np.asarray(v, order="C").dtype),
+             int(np.asarray(v, order="C").nbytes)) for k, v in sorted(sample.items())]
+    buckets, cur, cur_sz = [], [], 0
+    for item in meta:
+        if cur and cur_sz + item[3] > bucket_bytes:
+            buckets.append((cur, cur_sz))
+            cur, cur_sz = [], 0
+        cur.append(item)
+        cur_sz += item[3]
+    if cur:
+        buckets.append((cur, cur_sz))
+
+    restored = {}
+    for b_items, b_bytes in buckets:
+        flat = np.empty(b_bytes, dtype=np.uint8)
+        off = 0
+        for k, shape, dt_str, nb in b_items:
+            if nb > 0:
+                flat[off:off + nb] = np.asarray(sample[k], order="C").reshape(-1).view(np.uint8)
+                off += nb
+        off = 0
+        for k, shape, dt_str, nb in b_items:
+            dt = np.dtype(dt_str)
+            if nb == 0:
+                restored[k] = np.empty(shape, dtype=dt)
+            else:
+                numel = int(np.prod(shape)) if len(shape) > 0 else 1
+                restored[k] = np.frombuffer(flat, dtype=dt, count=numel, offset=off).reshape(shape).copy()
+                off += nb
+
+    for k, v in sample.items():
+        assert restored[k].shape == v.shape and restored[k].dtype == v.dtype
+        assert restored[k].tobytes() == v.tobytes()
+
+
 def main():
     test_compress_full_python_sdk()
     test_lifecycle_delete_retain_compact_python()
     test_distributed_rank_store_offline()
+    test_v4_ordsub_and_flat_bucket_packing()
     print("test_v3_features.py PASS")
     return 0
 

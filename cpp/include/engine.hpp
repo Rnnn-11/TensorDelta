@@ -32,8 +32,8 @@ struct EngineParams {
   double min_gain = 0.02;         // delta payload must be >= 2% smaller than full
   uint32_t max_chain_depth = 10;  // deeper deltas are rebased to Full
   size_t sparse_gap = 16;
-  int force_strategy = -1;        // -1 = adaptive; 1..5 = force DeltaStrategy (experiments)
-  uint64_t base_cache_budget = 1ull << 30;  // bytes of cached delta bases; 0 disables
+  int force_strategy = -1;        // -1 = adaptive; 1..6 = force DeltaStrategy (experiments)
+  uint64_t base_cache_budget = 2ull << 30;  // 2 GiB cached delta bases (covers GPT-2 1.57 GiB); 0 disables
   bool disable_dedup = false;     // true-full-rewrite baseline: every block stored,
                                   // duplicates allowed (no Ref, no index entries)
   // Joint-cost decision weights (0 = pure size, the default): the chosen
@@ -59,7 +59,7 @@ struct DeltaSaveStats {
   uint64_t blocks_full_compressed = 0;  // Full blocks stored compressed (v3)
   double encode_ms = 0.0;           // total time in delta decisions
   uint32_t max_chain_depth = 0;
-  uint64_t strategy_counts[kNumDeltaStrategies] = {0, 0, 0, 0, 0, 0};  // indexed by DeltaStrategy
+  uint64_t strategy_counts[kNumDeltaStrategies] = {};  // indexed by DeltaStrategy
   // Phase profiling (save pipeline breakdown, milliseconds):
   double probe_ms = 0.0;            // dedup probes (hash + byte compare)
   double base_ms = 0.0;             // base materialization (cache hit / chain walk)
@@ -176,6 +176,8 @@ class Engine {
     uint64_t raw_size = 0;
   };
   std::unordered_map<BlockId, ContentMeta, BlockIdHasher> content_meta_;
+  // Per-checkpoint tensor name -> index map for O(1) lookup in resolve_block().
+  std::vector<std::unordered_map<std::string, size_t>> cp_tensor_index_;
 
   void rebuild_content_meta_locked();
   void decode_full_content(const ContentMeta& cm, const BlockId& expected_content_id,

@@ -54,8 +54,14 @@ struct BlockEntry {
   // Encoding of kFull payloads stored in blocks/ (zero-breaking Manifest v2):
   //   0 = raw bytes (v2 default, payload_id unused/zero)
   //   1 = zstd(raw) (stored in blocks/ under payload_id)
-  //   2 = zstd(byte_shuffle(raw, elem_size)) (stored in blocks/ under payload_id)
-  enum FullEncoding : uint8_t { kFullRaw = 0, kFullZstd = 1, kFullShuffleZstd = 2 };
+  //   2 = zstd(byte_shuffle(raw, elem_size)) (v3, stored under payload_id)
+  //   3 = zstd(byte_shuffle_rotl1(raw, elem_size)) (v4 exponent-aligned, stored under payload_id)
+  enum FullEncoding : uint8_t {
+    kFullRaw = 0,
+    kFullZstd = 1,
+    kFullShuffleZstd = 2,
+    kFullRotShuffleZstd = 3,
+  };
   uint8_t kind = kFull;
   uint8_t strategy = 0;  // DeltaStrategy for kDelta; FullEncoding for kFull
   BlockId content_id;    // hash of the block's raw bytes

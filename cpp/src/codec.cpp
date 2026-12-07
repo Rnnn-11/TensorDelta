@@ -349,6 +349,257 @@ std::vector<uint8_t> byte_unshuffle(const uint8_t* src, size_t n, uint8_t elem_s
   return out;
 }
 
+namespace {
+
+inline uint16_t float_to_ordered16(uint16_t u) {
+  return (u & 0x8000u) ? static_cast<uint16_t>(~u) : static_cast<uint16_t>(u ^ 0x8000u);
+}
+inline uint16_t ordered_to_float16(uint16_t o) {
+  return (o & 0x8000u) ? static_cast<uint16_t>(o ^ 0x8000u) : static_cast<uint16_t>(~o);
+}
+inline uint16_t zigzag_enc16(uint16_t u) {
+  return static_cast<uint16_t>((u << 1) ^ static_cast<uint16_t>(0u - (u >> 15)));
+}
+inline uint16_t zigzag_dec16(uint16_t z) {
+  return static_cast<uint16_t>((z >> 1) ^ static_cast<uint16_t>(0u - (z & 1u)));
+}
+
+inline uint32_t float_to_ordered32(uint32_t u) {
+  return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+}
+inline uint32_t ordered_to_float32(uint32_t o) {
+  return (o & 0x80000000u) ? (o ^ 0x80000000u) : ~o;
+}
+inline uint32_t zigzag_enc32(uint32_t u) {
+  return (u << 1) ^ (0u - (u >> 31));
+}
+inline uint32_t zigzag_dec32(uint32_t z) {
+  return (z >> 1) ^ (0u - (z & 1u));
+}
+
+inline uint64_t float_to_ordered64(uint64_t u) {
+  return (u & 0x8000000000000000ull) ? ~u : (u ^ 0x8000000000000000ull);
+}
+inline uint64_t ordered_to_float64(uint64_t o) {
+  return (o & 0x8000000000000000ull) ? (o ^ 0x8000000000000000ull) : ~o;
+}
+inline uint64_t zigzag_enc64(uint64_t u) {
+  return (u << 1) ^ (0ull - (u >> 63));
+}
+inline uint64_t zigzag_dec64(uint64_t z) {
+  return (z >> 1) ^ (0ull - (z & 1ull));
+}
+
+}  // namespace
+
+std::vector<uint8_t> byte_shuffle_rotl1(const uint8_t* src, size_t n, uint8_t elem_size) {
+  std::vector<uint8_t> out(n);
+  if (n == 0) return out;
+  if (elem_size <= 1 || n < elem_size) {
+    std::memcpy(out.data(), src, n);
+    return out;
+  }
+  const size_t count = n / elem_size;
+  const size_t body = count * elem_size;
+  uint8_t* dst = out.data();
+  if (elem_size == 2) {
+    uint8_t* p0 = dst;
+    uint8_t* p1 = dst + count;
+    for (size_t i = 0; i < count; ++i) {
+      uint16_t u;
+      std::memcpy(&u, src + i * 2, 2);
+      u = static_cast<uint16_t>((u << 1) | (u >> 15));
+      p0[i] = static_cast<uint8_t>(u & 0xFFu);
+      p1[i] = static_cast<uint8_t>(u >> 8);
+    }
+  } else if (elem_size == 4) {
+    uint8_t* p0 = dst;
+    uint8_t* p1 = dst + count;
+    uint8_t* p2 = dst + count * 2;
+    uint8_t* p3 = dst + count * 3;
+    for (size_t i = 0; i < count; ++i) {
+      uint32_t u;
+      std::memcpy(&u, src + i * 4, 4);
+      u = (u << 1) | (u >> 31);
+      p0[i] = static_cast<uint8_t>(u & 0xFFu);
+      p1[i] = static_cast<uint8_t>((u >> 8) & 0xFFu);
+      p2[i] = static_cast<uint8_t>((u >> 16) & 0xFFu);
+      p3[i] = static_cast<uint8_t>(u >> 24);
+    }
+  } else if (elem_size == 8) {
+    uint8_t* p[8];
+    for (int k = 0; k < 8; ++k) p[k] = dst + count * static_cast<size_t>(k);
+    for (size_t i = 0; i < count; ++i) {
+      uint64_t u;
+      std::memcpy(&u, src + i * 8, 8);
+      u = (u << 1) | (u >> 63);
+      for (int k = 0; k < 8; ++k) p[k][i] = static_cast<uint8_t>((u >> (k * 8)) & 0xFFu);
+    }
+  } else {
+    return byte_shuffle(src, n, elem_size);
+  }
+  if (body < n) std::memcpy(dst + body, src + body, n - body);
+  return out;
+}
+
+std::vector<uint8_t> byte_unshuffle_rotr1(const uint8_t* src, size_t n, uint8_t elem_size) {
+  std::vector<uint8_t> out(n);
+  if (n == 0) return out;
+  if (elem_size <= 1 || n < elem_size) {
+    std::memcpy(out.data(), src, n);
+    return out;
+  }
+  const size_t count = n / elem_size;
+  const size_t body = count * elem_size;
+  uint8_t* dst = out.data();
+  if (elem_size == 2) {
+    const uint8_t* p0 = src;
+    const uint8_t* p1 = src + count;
+    for (size_t i = 0; i < count; ++i) {
+      uint16_t u = static_cast<uint16_t>(p0[i]) | (static_cast<uint16_t>(p1[i]) << 8);
+      u = static_cast<uint16_t>((u >> 1) | (u << 15));
+      std::memcpy(dst + i * 2, &u, 2);
+    }
+  } else if (elem_size == 4) {
+    const uint8_t* p0 = src;
+    const uint8_t* p1 = src + count;
+    const uint8_t* p2 = src + count * 2;
+    const uint8_t* p3 = src + count * 3;
+    for (size_t i = 0; i < count; ++i) {
+      uint32_t u = static_cast<uint32_t>(p0[i]) |
+                   (static_cast<uint32_t>(p1[i]) << 8) |
+                   (static_cast<uint32_t>(p2[i]) << 16) |
+                   (static_cast<uint32_t>(p3[i]) << 24);
+      u = (u >> 1) | (u << 31);
+      std::memcpy(dst + i * 4, &u, 4);
+    }
+  } else if (elem_size == 8) {
+    const uint8_t* p[8];
+    for (int k = 0; k < 8; ++k) p[k] = src + count * static_cast<size_t>(k);
+    for (size_t i = 0; i < count; ++i) {
+      uint64_t u = 0;
+      for (int k = 0; k < 8; ++k) u |= static_cast<uint64_t>(p[k][i]) << (k * 8);
+      u = (u >> 1) | (u << 63);
+      std::memcpy(dst + i * 8, &u, 8);
+    }
+  } else {
+    return byte_unshuffle(src, n, elem_size);
+  }
+  if (body < n) std::memcpy(dst + body, src + body, n - body);
+  return out;
+}
+
+std::vector<uint8_t> ordered_sub_zigzag_shuffle(const uint8_t* A, const uint8_t* B,
+                                                size_t n, uint8_t elem_size) {
+  std::vector<uint8_t> out(n);
+  if (n == 0) return out;
+  uint8_t* dst = out.data();
+  if (elem_size != 2 && elem_size != 4 && elem_size != 8) {
+    for (size_t i = 0; i < n; ++i) dst[i] = A[i] ^ B[i];
+    return out;
+  }
+  const size_t count = n / elem_size;
+  const size_t body = count * elem_size;
+  if (elem_size == 2) {
+    uint8_t* p0 = dst;
+    uint8_t* p1 = dst + count;
+    for (size_t i = 0; i < count; ++i) {
+      uint16_t ua, ub;
+      std::memcpy(&ua, A + i * 2, 2);
+      std::memcpy(&ub, B + i * 2, 2);
+      uint16_t diff = static_cast<uint16_t>(float_to_ordered16(ub) - float_to_ordered16(ua));
+      uint16_t z = zigzag_enc16(diff);
+      p0[i] = static_cast<uint8_t>(z & 0xFFu);
+      p1[i] = static_cast<uint8_t>(z >> 8);
+    }
+  } else if (elem_size == 4) {
+    uint8_t* p0 = dst;
+    uint8_t* p1 = dst + count;
+    uint8_t* p2 = dst + count * 2;
+    uint8_t* p3 = dst + count * 3;
+    for (size_t i = 0; i < count; ++i) {
+      uint32_t ua, ub;
+      std::memcpy(&ua, A + i * 4, 4);
+      std::memcpy(&ub, B + i * 4, 4);
+      uint32_t diff = float_to_ordered32(ub) - float_to_ordered32(ua);
+      uint32_t z = zigzag_enc32(diff);
+      p0[i] = static_cast<uint8_t>(z & 0xFFu);
+      p1[i] = static_cast<uint8_t>((z >> 8) & 0xFFu);
+      p2[i] = static_cast<uint8_t>((z >> 16) & 0xFFu);
+      p3[i] = static_cast<uint8_t>(z >> 24);
+    }
+  } else {  // elem_size == 8
+    uint8_t* p[8];
+    for (int k = 0; k < 8; ++k) p[k] = dst + count * static_cast<size_t>(k);
+    for (size_t i = 0; i < count; ++i) {
+      uint64_t ua, ub;
+      std::memcpy(&ua, A + i * 8, 8);
+      std::memcpy(&ub, B + i * 8, 8);
+      uint64_t diff = float_to_ordered64(ub) - float_to_ordered64(ua);
+      uint64_t z = zigzag_enc64(diff);
+      for (int k = 0; k < 8; ++k) p[k][i] = static_cast<uint8_t>((z >> (k * 8)) & 0xFFu);
+    }
+  }
+  for (size_t i = body; i < n; ++i) dst[i] = A[i] ^ B[i];
+  return out;
+}
+
+std::vector<uint8_t> ordered_sub_zigzag_unshuffle_apply(const uint8_t* A,
+                                                        const uint8_t* shuf_zz,
+                                                        size_t n, uint8_t elem_size) {
+  std::vector<uint8_t> out(n);
+  if (n == 0) return out;
+  uint8_t* dst = out.data();
+  if (elem_size != 2 && elem_size != 4 && elem_size != 8) {
+    for (size_t i = 0; i < n; ++i) dst[i] = A[i] ^ shuf_zz[i];
+    return out;
+  }
+  const size_t count = n / elem_size;
+  const size_t body = count * elem_size;
+  if (elem_size == 2) {
+    const uint8_t* p0 = shuf_zz;
+    const uint8_t* p1 = shuf_zz + count;
+    for (size_t i = 0; i < count; ++i) {
+      uint16_t ua;
+      std::memcpy(&ua, A + i * 2, 2);
+      uint16_t z = static_cast<uint16_t>(p0[i]) | (static_cast<uint16_t>(p1[i]) << 8);
+      uint16_t diff = zigzag_dec16(z);
+      uint16_t ub = ordered_to_float16(static_cast<uint16_t>(float_to_ordered16(ua) + diff));
+      std::memcpy(dst + i * 2, &ub, 2);
+    }
+  } else if (elem_size == 4) {
+    const uint8_t* p0 = shuf_zz;
+    const uint8_t* p1 = shuf_zz + count;
+    const uint8_t* p2 = shuf_zz + count * 2;
+    const uint8_t* p3 = shuf_zz + count * 3;
+    for (size_t i = 0; i < count; ++i) {
+      uint32_t ua;
+      std::memcpy(&ua, A + i * 4, 4);
+      uint32_t z = static_cast<uint32_t>(p0[i]) |
+                   (static_cast<uint32_t>(p1[i]) << 8) |
+                   (static_cast<uint32_t>(p2[i]) << 16) |
+                   (static_cast<uint32_t>(p3[i]) << 24);
+      uint32_t diff = zigzag_dec32(z);
+      uint32_t ub = ordered_to_float32(float_to_ordered32(ua) + diff);
+      std::memcpy(dst + i * 4, &ub, 4);
+    }
+  } else {  // elem_size == 8
+    const uint8_t* p[8];
+    for (int k = 0; k < 8; ++k) p[k] = shuf_zz + count * static_cast<size_t>(k);
+    for (size_t i = 0; i < count; ++i) {
+      uint64_t ua;
+      std::memcpy(&ua, A + i * 8, 8);
+      uint64_t z = 0;
+      for (int k = 0; k < 8; ++k) z |= static_cast<uint64_t>(p[k][i]) << (k * 8);
+      uint64_t diff = zigzag_dec64(z);
+      uint64_t ub = ordered_to_float64(float_to_ordered64(ua) + diff);
+      std::memcpy(dst + i * 8, &ub, 8);
+    }
+  }
+  for (size_t i = body; i < n; ++i) dst[i] = A[i] ^ shuf_zz[i];
+  return out;
+}
+
 std::vector<uint8_t> sparse_encode(const uint8_t* delta, size_t n, const SparseParams& p) {
   // Pass 1: collect runs [start, end). Scans are word-at-a-time (first_zero /
   // first_nonzero); semantics identical to the original byte loops.

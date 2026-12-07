@@ -66,9 +66,9 @@ CompressedFull maybe_compress_full_block(const uint8_t* raw, uint64_t sz,
   std::vector<uint8_t> cand;
   uint8_t cand_strategy = BlockEntry::kFullRaw;
   if (params.enable_shuffle && elem_size >= 2 && sz >= elem_size) {
-    auto shuf = byte_shuffle(raw, static_cast<size_t>(sz), elem_size);
+    auto shuf = byte_shuffle_rotl1(raw, static_cast<size_t>(sz), elem_size);
     cand = zstd_compress(shuf.data(), shuf.size(), params.zstd_level);
-    cand_strategy = BlockEntry::kFullShuffleZstd;
+    cand_strategy = BlockEntry::kFullRotShuffleZstd;
   } else {
     cand = zstd_compress(raw, static_cast<size_t>(sz), params.zstd_level);
     cand_strategy = BlockEntry::kFullZstd;
@@ -143,12 +143,27 @@ Engine::Engine(std::string root, const EngineParams& params)
   store_.gc_unreferenced(ref_content);
   delta_store_.gc_unreferenced(ref_delta);
   ::unlink((manifest_path(root_) + ".tmp").c_str());
+  // Build O(1) per-checkpoint tensor lookup maps for resolve_block().
+  cp_tensor_index_.resize(manifest_.checkpoints.size());
+  for (size_t ci = 0; ci < manifest_.checkpoints.size(); ++ci) {
+    auto& tmap = cp_tensor_index_[ci];
+    const auto& tensors = manifest_.checkpoints[ci].tensors;
+    tmap.reserve(tensors.size());
+    for (size_t ti = 0; ti < tensors.size(); ++ti) tmap.emplace(tensors[ti].meta.name, ti);
+  }
 }
 
 void Engine::rebuild_content_meta_locked() {
   content_meta_.clear();
-  for (const auto& cp : manifest_.checkpoints) {
-    for (const auto& t : cp.tensors) {
+  cp_tensor_index_.clear();
+  cp_tensor_index_.resize(manifest_.checkpoints.size());
+  for (size_t ci = 0; ci < manifest_.checkpoints.size(); ++ci) {
+    const auto& cp = manifest_.checkpoints[ci];
+    auto& tmap = cp_tensor_index_[ci];
+    tmap.reserve(cp.tensors.size());
+    for (size_t ti = 0; ti < cp.tensors.size(); ++ti) {
+      const auto& t = cp.tensors[ti];
+      tmap.emplace(t.meta.name, ti);
       const uint8_t elem_size = float_elem_size(t.meta.dtype);
       for (const auto& b : t.blocks) {
         if (b.kind == BlockEntry::kFull) {
@@ -176,6 +191,9 @@ void Engine::decode_full_content(const ContentMeta& cm, const BlockId& expected_
   } else if (cm.full_strategy == BlockEntry::kFullShuffleZstd) {
     auto shuf = zstd_decompress(enc.data(), enc.size(), static_cast<size_t>(cm.raw_size));
     out = byte_unshuffle(shuf.data(), shuf.size(), cm.elem_size);
+  } else if (cm.full_strategy == BlockEntry::kFullRotShuffleZstd) {
+    auto shuf = zstd_decompress(enc.data(), enc.size(), static_cast<size_t>(cm.raw_size));
+    out = byte_unshuffle_rotr1(shuf.data(), shuf.size(), cm.elem_size);
   } else {
     throw std::runtime_error("decode_full_content: unsupported full strategy " +
                              std::to_string(cm.full_strategy));
@@ -638,8 +656,10 @@ SaveResult Engine::save(const std::string& checkpoint_name,
         const size_t k = dup.first;
         const size_t first_k = full_tasks[dup.second].k;
         const BlockEntry& src_be = entries[first_k];
-        if (src_be.strategy == BlockEntry::kFullShuffleZstd &&
-            elem_sizes[k] != elem_sizes[first_k]) {
+        const bool is_shuffled_full =
+            (src_be.strategy == BlockEntry::kFullShuffleZstd ||
+             src_be.strategy == BlockEntry::kFullRotShuffleZstd);
+        if (is_shuffled_full && elem_sizes[k] != elem_sizes[first_k]) {
           // Cross-dtype duplicate of a shuffled compressed Full block: emit Ref so
           // restore decodes via content_meta_[content_id] with the canonical elem_size.
           entries[k].kind = BlockEntry::kRef;
@@ -686,7 +706,12 @@ SaveResult Engine::save(const std::string& checkpoint_name,
 
     // --- Commit atomically ---
     auto t_manifest = std::chrono::steady_clock::now();
+    std::unordered_map<std::string, size_t> new_tmap;
+    new_tmap.reserve(cp.tensors.size());
+    for (size_t ti = 0; ti < cp.tensors.size(); ++ti)
+      new_tmap.emplace(cp.tensors[ti].meta.name, ti);
     manifest_.checkpoints.push_back(std::move(cp));
+    cp_tensor_index_.push_back(std::move(new_tmap));
     checkpoint_added = true;
     manifest_.next_segment_id = store_.segment_count();
     manifest_.next_delta_segment_id = delta_store_.segment_count();
@@ -700,7 +725,10 @@ SaveResult Engine::save(const std::string& checkpoint_name,
       for (auto& kv : new_content_metas) content_meta_.emplace(kv.first, kv.second);
       write_requires_reopen_ = true;
     } else {
-      if (checkpoint_added) manifest_.checkpoints.pop_back();
+      if (checkpoint_added) {
+        manifest_.checkpoints.pop_back();
+        cp_tensor_index_.pop_back();
+      }
       manifest_.seq = previous_seq;
       manifest_.next_segment_id = previous_next_segment;
       manifest_.next_delta_segment_id = previous_next_delta_segment;
@@ -765,11 +793,17 @@ const uint8_t* Engine::resolve_block(uint32_t cp_pos, const std::string& tensor_
     throw std::runtime_error("resolve_block: checkpoint position out of range");
   const CheckpointEntry& cp = manifest_.checkpoints[cp_pos];
   const TensorEntry* te = nullptr;
-  for (const auto& t : cp.tensors)
-    if (t.meta.name == tensor_name) {
-      te = &t;
-      break;
-    }
+  if (cp_pos < cp_tensor_index_.size()) {
+    const auto& tmap = cp_tensor_index_[cp_pos];
+    auto tit = tmap.find(tensor_name);
+    if (tit != tmap.end() && tit->second < cp.tensors.size()) te = &cp.tensors[tit->second];
+  } else {
+    for (const auto& t : cp.tensors)
+      if (t.meta.name == tensor_name) {
+        te = &t;
+        break;
+      }
+  }
   if (!te || bidx >= te->blocks.size())
     throw std::runtime_error("resolve_block: base block not found for tensor '" + tensor_name +
                              "' block " + std::to_string(bidx) + " at checkpoint " + cp.name);
@@ -1125,9 +1159,12 @@ CompactResult Engine::compact_with_drop_set_locked(
             cm = cit->second;
           }
 
+          const bool is_shuffled_full =
+              (cm.full_strategy == BlockEntry::kFullShuffleZstd ||
+               cm.full_strategy == BlockEntry::kFullRotShuffleZstd);
           const bool can_copy_compressed_verbatim =
               (cm.full_strategy == BlockEntry::kFullZstd) ||
-              (cm.full_strategy == BlockEntry::kFullShuffleZstd && cm.elem_size == elem_size);
+              (is_shuffled_full && cm.elem_size == elem_size);
 
           if (can_copy_compressed_verbatim) {
             std::vector<uint8_t> enc;

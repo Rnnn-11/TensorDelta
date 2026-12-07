@@ -94,6 +94,9 @@ target_link_libraries(td_test_full_compress PRIVATE tensordelta_core)
 add_executable(td_test_compaction cpp/tests/test_compaction.cpp)
 target_link_libraries(td_test_compaction PRIVATE tensordelta_core)
 
+add_executable(td_test_ordsub cpp/tests/test_ordsub.cpp)
+target_link_libraries(td_test_ordsub PRIVATE tensordelta_core)
+
 # --- Demo ---
 add_executable(demo_mvp cpp/tests/demo_mvp.cpp)
 target_link_libraries(demo_mvp PRIVATE tensordelta_core)

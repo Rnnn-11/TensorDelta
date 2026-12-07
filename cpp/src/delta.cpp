@@ -35,6 +35,7 @@ const char* delta_strategy_name(DeltaStrategy s) {
     case DeltaStrategy::kSparseZstd: return "xor+sparse+zstd";
     case DeltaStrategy::kWordVarint: return "xor+wordvarint";
     case DeltaStrategy::kShuffleZstd: return "xor+shuffle+zstd";
+    case DeltaStrategy::kSubShuffleZstd: return "sub+shuffle+zstd";
   }
   return "?";
 }
@@ -63,6 +64,14 @@ DeltaDecision encode_delta_forced(DeltaStrategy forced, const uint8_t* A,
     dec.encoded = {0, 0, 0, 0};
     dec.encoded_size = 4;
     dec.nonzero_bytes = 0;
+    dec.encode_ms = ms_since(t0);
+    return dec;
+  }
+
+  if (forced == DeltaStrategy::kSubShuffleZstd) {
+    auto sh = ordered_sub_zigzag_shuffle(A, B, n, p.elem_size);
+    dec.encoded = zstd_compress(sh.data(), sh.size(), p.zstd_level);
+    dec.encoded_size = dec.encoded.size();
     dec.encode_ms = ms_since(t0);
     return dec;
   }
@@ -132,6 +141,9 @@ DeltaDecision encode_delta(const uint8_t* A, const uint8_t* B, size_t n,
   // cannot win the FPC candidate (varints grow to 5 bytes/word).
   double est_nz_ratio = 1.0;
   double est_low_magnitude = 0.0;
+  uint64_t sample_sub_hi_z = 0;
+  uint64_t sample_xor_hi_z = 0;
+  const bool try_shuffle = p.enable_shuffle && p.elem_size >= 2 && n >= p.elem_size;
   if (p.predict) {
     uint64_t snz = 0, stotal = 0, slow = 0, swords = 0;
     for (size_t i = 0; i + 8 <= n; i += 257) {
@@ -143,13 +155,55 @@ DeltaDecision encode_delta(const uint8_t* A, const uint8_t* B, size_t n,
         ++swords;
         if (x <= 0x00FFFFFF) ++slow;  // high byte zero: varint <= 4 bytes
       }
+      if (try_shuffle) {
+        const size_t aligned = i - (i % p.elem_size);
+        if (p.elem_size == 2 && aligned + 2 <= n) {
+          uint16_t ua, ub;
+          std::memcpy(&ua, A + aligned, 2);
+          std::memcpy(&ub, B + aligned, 2);
+          uint16_t oa = (ua & 0x8000u) ? static_cast<uint16_t>(~ua) : static_cast<uint16_t>(ua ^ 0x8000u);
+          uint16_t ob = (ub & 0x8000u) ? static_cast<uint16_t>(~ub) : static_cast<uint16_t>(ub ^ 0x8000u);
+          uint16_t d = static_cast<uint16_t>(ob - oa);
+          uint16_t z = static_cast<uint16_t>((d << 1) ^ static_cast<uint16_t>(0u - (d >> 15)));
+          uint16_t xr = static_cast<uint16_t>(ua ^ ub);
+          if ((z >> 8) == 0) ++sample_sub_hi_z;
+          if ((xr >> 8) == 0) ++sample_xor_hi_z;
+        } else if (p.elem_size == 4 && aligned + 4 <= n) {
+          uint32_t ua, ub;
+          std::memcpy(&ua, A + aligned, 4);
+          std::memcpy(&ub, B + aligned, 4);
+          uint32_t oa = (ua & 0x80000000u) ? ~ua : (ua ^ 0x80000000u);
+          uint32_t ob = (ub & 0x80000000u) ? ~ub : (ub ^ 0x80000000u);
+          uint32_t d = ob - oa;
+          uint32_t z = (d << 1) ^ (0u - (d >> 31));
+          uint32_t xr = ua ^ ub;
+          if ((z >> 24) == 0) ++sample_sub_hi_z;
+          if (((z >> 16) & 0xFFu) == 0) ++sample_sub_hi_z;
+          if ((xr >> 24) == 0) ++sample_xor_hi_z;
+          if (((xr >> 16) & 0xFFu) == 0) ++sample_xor_hi_z;
+        } else if (p.elem_size == 8 && aligned + 8 <= n) {
+          uint64_t ua, ub;
+          std::memcpy(&ua, A + aligned, 8);
+          std::memcpy(&ub, B + aligned, 8);
+          uint64_t oa = (ua & 0x8000000000000000ull) ? ~ua : (ua ^ 0x8000000000000000ull);
+          uint64_t ob = (ub & 0x8000000000000000ull) ? ~ub : (ub ^ 0x8000000000000000ull);
+          uint64_t d = ob - oa;
+          uint64_t z = (d << 1) ^ (0ull - (d >> 63));
+          uint64_t xr = ua ^ ub;
+          if ((z >> 56) == 0) ++sample_sub_hi_z;
+          if (((z >> 48) & 0xFFu) == 0) ++sample_sub_hi_z;
+          if ((xr >> 56) == 0) ++sample_xor_hi_z;
+          if (((xr >> 48) & 0xFFu) == 0) ++sample_xor_hi_z;
+        }
+      }
     }
     if (stotal) est_nz_ratio = static_cast<double>(snz) / stotal;
     if (swords) est_low_magnitude = static_cast<double>(slow) / swords;
   }
   bool try_sparse = !p.predict || est_nz_ratio < 0.30;
   bool try_fpc = (n % 4 == 0) && (!p.predict || est_low_magnitude >= 0.60);
-  bool try_shuffle = p.enable_shuffle && p.elem_size >= 2 && n >= p.elem_size;
+  bool try_sub_shuffle = try_shuffle && (!p.predict || sample_sub_hi_z >= sample_xor_hi_z);
+  bool try_xor_shuffle = try_shuffle && (!p.predict || sample_xor_hi_z > sample_sub_hi_z);
   bool try_plain_zstd = !(p.predict && try_shuffle && est_nz_ratio >= 0.30);
 
   // Build candidates, timing each individually so cpu_weight can compare
@@ -177,12 +231,20 @@ DeltaDecision encode_delta(const uint8_t* A, const uint8_t* B, size_t n,
     cands.push_back({DeltaStrategy::kZstd, pay.size(),
                      static_cast<double>(pay.size() + n), ms, std::move(pay)});
   }
-  if (try_shuffle) {
+  if (try_xor_shuffle) {
     auto [pay, ms] = timed("shufflezstd", [&] {
       auto shuf = byte_shuffle(delta_raw.data(), n, p.elem_size);
       return zstd_compress(shuf.data(), shuf.size(), p.zstd_level);
     });
     cands.push_back({DeltaStrategy::kShuffleZstd, pay.size(),
+                     static_cast<double>(pay.size() + 1.15 * n), ms, std::move(pay)});
+  }
+  if (try_sub_shuffle) {
+    auto [pay, ms] = timed("subshufflezstd", [&] {
+      auto shuf = ordered_sub_zigzag_shuffle(A, B, n, p.elem_size);
+      return zstd_compress(shuf.data(), shuf.size(), p.zstd_level);
+    });
+    cands.push_back({DeltaStrategy::kSubShuffleZstd, pay.size(),
                      static_cast<double>(pay.size() + 1.15 * n), ms, std::move(pay)});
   }
   if (try_sparse) {
@@ -267,6 +329,12 @@ std::vector<uint8_t> decode_delta(DeltaStrategy s, const uint8_t* A, size_t n,
       auto shuf = zstd_decompress(enc, enc_n, n);
       d = byte_unshuffle(shuf.data(), shuf.size(), elem_size);
       break;
+    }
+    case DeltaStrategy::kSubShuffleZstd: {
+      auto shuf = zstd_decompress(enc, enc_n, n);
+      auto out = ordered_sub_zigzag_unshuffle_apply(A, shuf.data(), n, elem_size);
+      if (out.size() != n) throw std::runtime_error("decode_delta: size mismatch");
+      return out;
     }
     case DeltaStrategy::kFull:
     default:

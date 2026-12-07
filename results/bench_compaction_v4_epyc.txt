@@ -1,0 +1,20 @@
+=== TensorDelta v3 Benchmark Suite ===
+
+--- Bench A & B: 30-version Training Stream (16 MiB/ckpt, 480 MiB logical) ---
+[Stream] v2_adaptive_no_gc          | v0=16.00 MiB (63.37 ms) | final=293.13 MiB (61.07% of 480 MiB) | peak=293.13 MiB | later_avg=57.08 ms | restore_avg=17.16 ms | verified=30 ckpts PASS
+[Stream] v3_compress_full_no_gc     | v0=13.01 MiB (62.74 ms) | final=284.74 MiB (59.32% of 480 MiB) | peak=284.74 MiB | later_avg=62.08 ms | restore_avg=18.81 ms | verified=30 ckpts PASS
+[Stream] v3_compress_full_retain5   | v0=13.01 MiB (60.89 ms) | final=50.66 MiB (10.55% of 480 MiB) | peak=98.55 MiB | later_avg=62.73 ms | restore_avg=13.19 ms | compact=5x (avg 345.24 ms, reclaimed 234.06 MiB) | verified=5 ckpts PASS
+
+--- Bench C: Hot-Path Verification (32 MiB ckpt, cold base_cache=0) ---
+[HotPath] threads=1 | cold_delta_wall=243.06 ms (base_misses=32, encode_wall=153.32 ms) | rebase_wall=117.68 ms (base_misses=0, encode_wall=0.00 ms, full=32)
+[HotPath] threads=8 | cold_delta_wall=100.34 ms (base_misses=32, encode_wall=22.93 ms) | rebase_wall=110.87 ms (base_misses=0, encode_wall=0.00 ms, full=32)
+[Strategy FP32] mode=adaptive_v4                | save_wall=138.06 ms | encode_wall=45.06 ms | delta=22.15 MiB (69.20%)
+[Strategy FP32] mode=forced_xor_shuffle_zstd    | save_wall=110.12 ms | encode_wall=13.22 ms | delta=22.98 MiB (71.82%)
+[Strategy FP32] mode=forced_ordsub_shuffle_zstd | save_wall=114.59 ms | encode_wall=12.51 ms | delta=22.15 MiB (69.20%)
+
+--- Bench D: BF16 Lossless Delta Ablation (32 MiB BF16, lr-like drift) ---
+[Strategy BF16] mode=v2_xor_shuffle_zstd      | v0=32.00 MiB | delta=13.97 MiB (43.65%) | save_wall=82.50 ms | encode_wall=15.54 ms | PASS
+[Strategy BF16] mode=v4_ordsub_shuffle_zstd   | v0=32.00 MiB | delta=12.30 MiB (38.43%) | save_wall=74.60 ms | encode_wall=12.28 ms | PASS
+[Strategy BF16] mode=v4_predict_fullcomp      | v0=22.43 MiB | delta=12.30 MiB (38.43%) | save_wall=87.52 ms | encode_wall=28.30 ms | PASS
+
+BENCH_COMPACTION_OK

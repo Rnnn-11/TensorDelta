@@ -21,10 +21,11 @@ enum class DeltaStrategy : uint8_t {
   kSparseZstd = 3, // enc = zstd(sparse(delta_raw))
   kWordVarint = 4,  // enc = wordvarint(delta_raw): consecutive-word XOR + varint
                     // (FPC-inspired; NOT the classic FPC algorithm)
-  kShuffleZstd = 5, // enc = zstd(byte_shuffle(delta_raw, elem_size)) for fp32/bf16/fp16/fp64
+  kShuffleZstd = 5,    // enc = zstd(byte_shuffle(delta_raw, elem_size)) for fp32/bf16/fp16/fp64
+  kSubShuffleZstd = 6, // enc = zstd(byte_shuffle(zigzag(ordered(B) - ordered(A)), elem_size)) (v4)
 };
 
-constexpr size_t kNumDeltaStrategies = 6;
+constexpr size_t kNumDeltaStrategies = 7;
 
 const char* delta_strategy_name(DeltaStrategy s);
 

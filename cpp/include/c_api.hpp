@@ -36,7 +36,8 @@ typedef struct {
   uint64_t base_cache_bytes;// 0 = disable cache
   int force_strategy;       // -1 = adaptive (default); else a DeltaStrategy
                             // value (1=xor+zstd, 2=xor+sparse, 3=xor+sparse
-                            // +zstd, 4=xor+wordvarint, 5=xor+shuffle+zstd)
+                            // +zstd, 4=xor+wordvarint, 5=xor+shuffle+zstd,
+                            // 6=sub+shuffle+zstd)
   int compress_full;        // 1 = lossless compression for Full/Rebase blocks (v3)
 } td_engine_config;
 

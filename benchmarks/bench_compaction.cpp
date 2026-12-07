@@ -269,7 +269,7 @@ int main(int argc, char** argv) {
   }
 
   // Forced strategy fast-path vs adaptive on 32 MiB checkpoint (8 threads).
-  for (int forced : {-1, 5}) {
+  for (int forced : {-1, 5, 6}) {
     std::string dir = base_root + "/force_" + std::to_string(forced);
     clean_dir(dir);
     EngineParams p;
@@ -282,9 +282,62 @@ int main(int argc, char** argv) {
     auto t1 = std::chrono::steady_clock::now();
     SaveResult r1 = e.save("v1", {make_t("w", "float32", {int64_t(n_hot)}, h1)});
     double wall = ms_since(t1);
-    std::cout << "[Strategy] mode=" << (forced < 0 ? "adaptive_all5" : "forced_shuffle_zstd")
+    const char* mname = forced < 0 ? "adaptive_v4"
+                        : (forced == 5 ? "forced_xor_shuffle_zstd" : "forced_ordsub_shuffle_zstd");
+    std::cout << "[Strategy FP32] mode=" << std::setw(26) << std::left << mname << std::right
               << " | save_wall=" << wall << " ms | encode_wall=" << r1.delta.encode_wall_ms
-              << " ms | delta=" << (r1.delta.delta_bytes_written / kMiB) << " MiB\n";
+              << " ms | delta=" << (r1.delta.delta_bytes_written / kMiB) << " MiB ("
+              << (100.0 * r1.delta.delta_bytes_written / (n_hot * 4.0)) << "%)\n";
+    clean_dir(dir);
+  }
+
+  // Bench D: BF16 32 MiB weight update (XOR+Shuffle vs v4 OrdSub+ZigZag+Shuffle).
+  std::cout << "\n--- Bench D: BF16 Lossless Delta Ablation (32 MiB BF16, lr-like drift) ---\n";
+  const size_t n_bf = 16 * 1024 * 1024;  // 32 MiB bf16
+  std::vector<uint8_t> bf0(n_bf * 2), bf1(n_bf * 2);
+  {
+    std::mt19937 rng(8001);
+    std::normal_distribution<float> d0(0.0f, 0.02f), ds(0.0f, 5e-4f);
+    for (size_t i = 0; i < n_bf; ++i) {
+      float x = d0(rng), y = x + ds(rng);
+      uint32_t ux = 0, uy = 0;
+      std::memcpy(&ux, &x, 4);
+      std::memcpy(&uy, &y, 4);
+      uint16_t b0 = static_cast<uint16_t>(ux >> 16);
+      uint16_t b1 = static_cast<uint16_t>(uy >> 16);
+      std::memcpy(&bf0[i * 2], &b0, 2);
+      std::memcpy(&bf1[i * 2], &b1, 2);
+    }
+  }
+  for (int forced : {5, 6, -1}) {
+    std::string dir = base_root + "/bf16_" + std::to_string(forced);
+    clean_dir(dir);
+    EngineParams p;
+    p.block_size = 1 << 20;
+    p.enable_delta = true;
+    p.predict_mode = true;
+    p.compress_full = (forced < 0);
+    p.encode_threads = 8;
+    p.restore_threads = 8;
+    p.force_strategy = forced;
+    Engine e(dir, p);
+    SaveResult r0 = e.save("v0", {make_t("w", "bfloat16", {int64_t(n_bf)}, bf0)});
+    auto t1 = std::chrono::steady_clock::now();
+    SaveResult r1 = e.save("v1", {make_t("w", "bfloat16", {int64_t(n_bf)}, bf1)});
+    double wall = ms_since(t1);
+    auto rb = e.restore(r1.checkpoint_id);
+    if (!verify_bytes(rb[0], bf1)) {
+      std::cerr << "BF16 VERIFY FAILED!\n";
+      return 1;
+    }
+    const char* mname = forced == 5 ? "v2_xor_shuffle_zstd"
+                        : (forced == 6 ? "v4_ordsub_shuffle_zstd" : "v4_predict_fullcomp");
+    std::cout << "[Strategy BF16] mode=" << std::setw(24) << std::left << mname << std::right
+              << " | v0=" << (r0.bytes_written / kMiB) << " MiB"
+              << " | delta=" << (r1.delta.delta_bytes_written / kMiB) << " MiB ("
+              << (100.0 * r1.delta.delta_bytes_written / (n_bf * 2.0)) << "%)"
+              << " | save_wall=" << wall << " ms | encode_wall=" << r1.delta.encode_wall_ms
+              << " ms | PASS\n";
     clean_dir(dir);
   }
 
